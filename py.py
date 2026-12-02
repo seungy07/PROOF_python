@@ -2,6 +2,7 @@
 # 최초 설치: py -m pip install fastapi uvicorn
 
 import uvicorn
+import uvicorn
 from fastapi import FastAPI
 
 app = FastAPI(title="프루프 AI 서버")
