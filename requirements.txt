@@ -19,6 +19,9 @@ torch==2.15.0
 # PDF 텍스트 추출
 pymupdf==2.2
 
+# 청킹 (토큰 기준 텍스트 분할)
+langchain-text-splitters==1.2.0
+
 # 개발·테스트
 pytest==9.2.0
 httpx==0.29.0

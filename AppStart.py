@@ -6,7 +6,10 @@ import uvicorn
 import uvicorn
 from fastapi import FastAPI
 
+from embedding.controller.Controller import router as embedding_router
+
 app = FastAPI(title="프루프 AI 서버")
+app.include_router(embedding_router)
 
 
 @app.get("/health")
