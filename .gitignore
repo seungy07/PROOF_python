@@ -1,1 +1,33 @@
-﻿.venv/
+# 환경 변수 (실제 키는 절대 커밋하지 않음)
+.env
+.env.*
+!.env.example
+
+# 가상환경
+.venv/
+venv/
+env/
+
+# 파이썬 캐시·빌드
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 테스트·도구 캐시
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# 모델 캐시 (Hugging Face / sentence-transformers)
+.cache/
+models/
+hf_cache/
+
+# IDE·OS
+.idea/
+.DS_Store
+Thumbs.db

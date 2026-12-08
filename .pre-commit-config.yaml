@@ -1,0 +1,7 @@
+# 커밋 전에 gitleaks로 API 키·비밀번호 같은 비밀값이 섞였는지 검사합니다.
+# 설치: pre-commit install  /  전체 검사: pre-commit run --all-files
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks

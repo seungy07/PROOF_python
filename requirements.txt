@@ -1,0 +1,25 @@
+# Python 3.12 기준. 팀원 간 환경을 맞추기 위해 버전을 고정합니다.
+
+# 웹 서버
+fastapi==0.165.2
+uvicorn[standard]==0.56.0
+pydantic-settings==2.16.4
+
+# DB (PostgreSQL + pgvector)
+psycopg[binary]==3.3.9
+pgvector==0.5.1
+
+# LLM (Gemini)
+google-genai==3.8.0
+
+# 임베딩 (EmbeddingGemma, 로컬 실행)
+sentence-transformers==6.3.0
+torch==2.15.0
+
+# PDF 텍스트 추출
+pymupdf==2.2
+
+# 개발·테스트
+pytest==9.2.0
+httpx==0.29.0
+pre-commit==4.7.0
