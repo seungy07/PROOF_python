@@ -13,7 +13,7 @@ class DocumentRequest(BaseModel):
 
 class PostingRequest(BaseModel):
     posting_id: int
-    s3_key: str  # S3 연동 전이라 지금은 로컬 파일 경로
+    s3_key: str | None = None  # 공고 파일이 있을 때만 (S3 연동 전이라 지금은 로컬 경로). 없으면 description 사용
 
 
 class SearchRequest(BaseModel):
@@ -35,6 +35,8 @@ def ingest_posting(req: PostingRequest) -> dict:
         return Service.ingest_posting(req.s3_key, req.posting_id)
     except Service.VersionConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except Service.PostingTextMissing as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 # 3) 질문 -> 고른 자료 버전 안에서 유사 청크 검색
