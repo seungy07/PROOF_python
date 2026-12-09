@@ -63,7 +63,7 @@ CREATE TABLE postings (
   employment_type VARCHAR(20) NULL,
   location VARCHAR(100) NULL,
   keywords VARCHAR(500) NULL,
-  description TEXT NOT NULL,
+  description TEXT NULL,
   original_file_key VARCHAR(500) NULL,
   source_url VARCHAR(500) NULL,
   close_at TIMESTAMP(6) NULL,
