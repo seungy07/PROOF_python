@@ -8,7 +8,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from feedback.Controller import router as feedback_router
-
+from embedding.controller.Controller import router as embedding_router
 # Gemini 재시도·모델 전환 로그가 콘솔에 보이도록 설정
 logging.basicConfig(level=logging.INFO, format="%(levelname)s [%(name)s] %(message)s")
 
