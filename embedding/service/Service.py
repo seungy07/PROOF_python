@@ -51,18 +51,27 @@ class Requirement(BaseModel):
 
 
 # 1. 파일 받기: 로컬 파일 -> 전체 텍스트 (문자열 하나)
-#    S3 연동 전이라 s3_key 자리에 로컬 경로를 받는다
+#    S3 연동 전이라 s3_key 자리에 로컬 경로를 받는다. S3를 붙일 때는 read_file만 바꾸면 된다
+
+def read_file(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
 
 def load_text(path: str) -> str:
+    data = read_file(path)
+
+    # 깃 README는 텍스트 그대로
+    if path.lower().endswith(".md"):
+        return data.decode("utf-8")
+
     if path.lower().endswith(".pdf"):
         # 텍스트 블록(≈문단) 사이에 빈 줄을 넣어 문단 경계를 남긴다
-        with pymupdf.open(path) as doc:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
             return "\n\n".join(b[4] for page in doc for b in page.get_text("blocks"))
 
     # 이미지(공고 이미지 등)는 Gemini로 텍스트 추출
     mime_type = mimetypes.guess_type(path)[0] or "image/png"
-    with open(path, "rb") as f:
-        data = f.read()
     resp = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=[
@@ -124,14 +133,14 @@ def extract_requirements(text: str) -> list[Requirement]:
 #    자료가 바뀌면 자바가 새 document_versions를 만들어 새 version_id로 호출한다
 #    (evidences가 chunks를 참조하므로 기존 청크는 지우지 않는다)
 
-def save_chunks(version_id: int, chunks: list[str], vectors) -> None:
+def save_chunks(version_id: int, chunks: list[str], vectors, source_path: str | None) -> None:
     with psycopg.connect(DATABASE_URL) as conn:
         register_vector(conn)
         with conn.transaction(), conn.cursor() as cur:
             cur.executemany(
-                "INSERT INTO chunks (version_id, chunk_index, content, embedding)"
-                " VALUES (%s, %s, %s, %s)",
-                [(version_id, i, content, vectors[i]) for i, content in enumerate(chunks)],
+                "INSERT INTO chunks (version_id, chunk_index, content, source_path, embedding)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                [(version_id, i, content, source_path, vectors[i]) for i, content in enumerate(chunks)],
             )
 
 
@@ -194,7 +203,9 @@ def ingest_doc(path: str, version_id: int) -> dict:
     if not chunks:
         return {"저장건수": 0}
     vectors = get_embedding(chunks)
-    save_chunks(version_id, chunks, vectors)
+    # 깃 자료는 README만 받으므로 출처도 README.md로 남긴다
+    source_path = "README.md" if path.lower().endswith(".md") else None
+    save_chunks(version_id, chunks, vectors, source_path)
     return {"저장건수": len(chunks)}
 
 
@@ -209,7 +220,9 @@ def ingest_posting(path: str | None, posting_id: int) -> dict:
     contents = [r.content for r in reqs]
     # 요건은 검색어로 쓰므로 질문용 프롬프트
     req_vectors = model.encode_query(contents, normalize_embeddings=True) if reqs else []
-    posting_vector = get_posting_vector(contents, req_vectors)
+    # 인재상(TALENT)은 직무 구분에 도움이 안 되어 공고 대표 벡터에서 뺀다
+    job = [i for i, r in enumerate(reqs) if r.kind != "TALENT"]
+    posting_vector = get_posting_vector([contents[i] for i in job], [req_vectors[i] for i in job])
     version = save_posting(posting_id, text, posting_vector, reqs, req_vectors)
     return {"공고버전": version, "요건수": len(reqs)}
 
