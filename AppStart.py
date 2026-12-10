@@ -1,3 +1,4 @@
+
 # AppStart.py — 프루프 AI 서버 통합 실행 진입점
 # 실행 (프로젝트 루트에서): python AppStart.py
 # API 문서: http://127.0.0.1:8000/docs
