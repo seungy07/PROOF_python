@@ -13,8 +13,8 @@ pgvector==0.5.1
 google-genai==3.8.0
 
 # 임베딩 (EmbeddingGemma, 로컬 실행)
-sentence-transformers==6.3.0
-torch==2.15.0
+sentence-transformers==6.3.0 
+torch==2.15.0 
 
 # PDF 텍스트 추출
 pymupdf==2.2
