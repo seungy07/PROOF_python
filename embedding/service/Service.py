@@ -40,8 +40,10 @@ splitter = RecursiveCharacterTextSplitter.from_huggingface_tokenizer(
 
 
 class Requirement(BaseModel):
-    kind: Literal["REQUIRED", "PREFERRED"]  # 필수 / 우대
-    content: str
+    kind: Literal["REQUIRED", "PREFERRED", "DUTY", "TALENT"]  # 필수 / 우대 / 담당 업무 / 인재상
+    content: str  # 요건 문장
+    keyword: str  # 정규화 키워드 (예: 테스트 코드)
+    source_text: str  # 요건이 나온 공고 본문 문장
 
 
 
@@ -97,14 +99,17 @@ def get_posting_vector(contents: list[str], req_vectors):
 
 
 
-# 4. 요건 추출: 공고 텍스트 -> Gemini -> [필수/우대 요건]
+# 4. 요건 추출: 공고 텍스트 -> Gemini -> [필수/우대/담당 업무/인재상 요건]
 
 def extract_requirements(text: str) -> list[Requirement]:
     resp = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=[
-            "아래 채용 공고에서 지원 자격 요건을 한 문장씩 뽑아 줘. "
-            "필수 요건은 REQUIRED, 우대 사항은 PREFERRED로 표시해 줘.\n\n" + text
+            "아래 채용 공고에서 요건을 한 문장씩 뽑아 줘.\n"
+            "- kind: 필수 자격은 REQUIRED, 우대 사항은 PREFERRED, 담당 업무는 DUTY, 인재상은 TALENT\n"
+            "- content: 요건 문장 (예: 운영 중 발생한 문제를 해결한 경험)\n"
+            "- keyword: 짧게 정규화한 키워드 (예: 테스트 코드, 문제 해결, 배포)\n"
+            "- source_text: 그 요건이 나온 공고 본문 문장을 그대로\n\n" + text
         ],
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -138,6 +143,18 @@ class VersionConflict(Exception):
     """현재 공고 버전에 요건이 이미 있음 (분석 결과가 참조할 수 있어 덮어쓰지 않는다)"""
 
 
+class PostingTextMissing(Exception):
+    """s3_key도 없고 postings.description도 비어 있어 요건을 뽑을 본문이 없음"""
+
+
+def load_description(posting_id: int) -> str:
+    with psycopg.connect(DATABASE_URL) as conn:
+        row = conn.execute("SELECT description FROM postings WHERE id = %s", (posting_id,)).fetchone()
+    if not row or not row[0]:
+        raise PostingTextMissing(f"공고 {posting_id}의 본문(description)이 비어 있어요")
+    return row[0]
+
+
 def save_posting(posting_id: int, text: str, posting_vector, reqs: list[Requirement], req_vectors) -> int:
     with psycopg.connect(DATABASE_URL) as conn:
         register_vector(conn)
@@ -155,9 +172,13 @@ def save_posting(posting_id: int, text: str, posting_vector, reqs: list[Requirem
                 (text, posting_vector, posting_id),
             )
             cur.executemany(
-                "INSERT INTO requirements (posting_id, posting_version, kind, content, embedding)"
-                " VALUES (%s, %s, %s, %s, %s)",
-                [(posting_id, version, r.kind, r.content, req_vectors[i]) for i, r in enumerate(reqs)],
+                "INSERT INTO requirements"
+                " (posting_id, posting_version, kind, content, keyword, source_text, embedding)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                [
+                    (posting_id, version, r.kind, r.content, r.keyword, r.source_text, req_vectors[i])
+                    for i, r in enumerate(reqs)
+                ],
             )
     return version
 
@@ -178,11 +199,12 @@ def ingest_doc(path: str, version_id: int) -> dict:
 
 
 
-# 공고: 파일 받기 -> 요건 추출 -> 요건·공고 임베딩 -> 저장
+# 공고: 본문 받기 -> 요건 추출 -> 요건·공고 임베딩 -> 저장
+#      파일(s3_key)이 있으면 파일에서 본문을 뽑고, 없으면 DB의 description을 쓴다 (텍스트 등록 공고)
 #      (LLM 호출은 DB 트랜잭션 밖에서 먼저 한다)
 
-def ingest_posting(path: str, posting_id: int) -> dict:
-    text = load_text(path)
+def ingest_posting(path: str | None, posting_id: int) -> dict:
+    text = load_text(path) if path else load_description(posting_id)
     reqs = extract_requirements(text)
     contents = [r.content for r in reqs]
     # 요건은 검색어로 쓰므로 질문용 프롬프트
