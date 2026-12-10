@@ -32,6 +32,29 @@ uvicorn main:app --reload
 
 실행 후 http://127.0.0.1:8000/docs 에서 API 문서를 볼 수 있습니다.
 
+## 임베딩 모델 (EmbeddingGemma 300M)
+
+문서 청크와 공고 요건을 768차원 벡터로 바꾸는 모델입니다. API 키 없이 로컬에서 실행됩니다.
+
+### 설치 (PC마다 최초 1회)
+
+`pip install -r requirements.txt`까지 마친 뒤, 가상환경을 켠 상태에서 진행합니다.
+
+1. [Hugging Face](https://huggingface.co) 계정으로 로그인하고 [모델 페이지](https://huggingface.co/google/embeddinggemma-300m)에서 Google 이용약관에 동의합니다.
+2. [토큰 설정](https://huggingface.co/settings/tokens)에서 Read 권한 토큰을 만듭니다. 토큰은 코드나 README에 적지 않습니다.
+3. 터미널에서 로그인하고 모델을 내려받습니다 (약 1.2GB).
+
+```powershell
+hf auth login
+hf download google/embeddinggemma-300m
+```
+
+모델은 `C:\Users\<사용자>\.cache\huggingface\hub`에 저장되고, 다음부터는 내려받지 않고 바로 불러옵니다.
+
+설치한 뒤에는 따로 설정할 것 없이 서버를 켜면 자동으로 불러와 사용합니다.
+
+`GatedRepoError`가 나면 약관에 동의하지 않았거나 로그인하지 않은 상태이니 1~3번을 확인합니다.
+
 ## 폴더 구조 (계획)
 
 ```
