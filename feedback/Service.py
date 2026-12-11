@@ -1,13 +1,16 @@
-"""자기소개서 첨삭 서비스 — 요건 판정 + 문장 단위 짧은 첨삭.
+"""자기소개서 첨삭 서비스 — 요건 판정 + 문장 단위 짧은 첨삭 + 자소서 전체 종합.
 
 화면: 문항 탭 / 첨삭 보기(빨간 삭제·초록 추가) / 왜 이렇게 고쳤나요(짧은 카드) / 이 문항의 요건 반영
-DB  : requirement_results(verdict·feedback) / evidences(quote) / revision_suggestions(before·after·reason)
+DB  : analyses / requirement_results(verdict·feedback) / evidences(quote) / revision_suggestions
 
 설계 원칙
 - Gemini 는 답변 전체를 다시 쓰지 않고, '바꿀 문장'만 최대 MAX_EDITS 개 고릅니다. (짧은 결과)
 - Gemini 가 인용한 문장(quote, before, insert_after)은 서버가 원문에 실제로 있는지 검증합니다.
-- 키워드가 원문에 있는지는 동의어 사전으로 서버가 한 번 더 확인합니다.
-- 원문·경험 공간에 없는 사실은 쓰지 않습니다. 근거 id 도 서버가 검증합니다.
+- 키워드 확인은 두 가지 기준을 씁니다.
+  · 기술 스택(Python, Docker, Git …): 단어(동의어 포함)만 있어도 언급으로 인정
+  · 역량·업무(리눅스 서버 운영, 성능 개선 …): 같은 문장에 '대상 + 행동'이 함께 있어야 인정
+    예) "리눅스 보드 제어" 는 대상(서버)·행동(운영)이 없어 '리눅스 서버 운영' 으로 보지 않음
+- 원문·경험 공간에 없는 사실은 쓰지 않고, 다듬을 때도 기술명·수치는 지우지 않습니다.
 실행은 프로젝트 루트의 AppStart.py 에서 합니다. (POST /feedback)
 """
 
@@ -36,31 +39,63 @@ RETRYABLE_CODES = {429, 500, 503, 504}
 MAX_ATTEMPTS_PER_MODEL = 3
 MAX_CONCURRENT_QUESTIONS = 3
 
-MAX_EDITS = 4  # 문항당 첨삭 문장 수 (화면 카드 수)
+MAX_EDITS = 4  # 문항당 첨삭 문장 수
+MAX_MISSING_CARDS_PER_QUESTION = 1  # 문항당 누락 카드 수 (같은 요건을 여러 문항에 반복하지 않음)
 TITLE_MAX = 40  # 카드 제목 최대 글자
 FEEDBACK_MAX = 60  # 요건별 수정 방향 최대 글자
+CARD_KEYWORD_MAX = 15  # 누락 카드 제목에 넣을 키워드 최대 글자
 SENTENCE_MATCH_RATIO = 0.85  # 인용 문장이 원문 문장과 이 이상 비슷해야 인정
 ANSWER_EVIDENCE_ID = "answer"
 MISSING_CARD_NOTE = "없는 경험은 쓰지 않아요. 관련 자료가 있으면 경험 공간에 추가해 주세요."
+MISSING_FEEDBACK = "관련 경험이 있다면 경험 공간에 추가하세요"
 DEFAULT_NEEDS_FEEDBACK = "관련 경험의 상황·행동·결과를 구체적으로 쓰세요"
-CARD_KEYWORD_MAX = 15  # 누락 카드 제목에 넣을 키워드 최대 글자
 
-# 동의어 사전: 공고 키워드(정규화 전) → 원문에 이 단어 중 하나가 있으면 '언급'으로 봄
-# 공고 키워드가 DB(requirements.keyword)에서 오면 여기에 계속 추가하면 됩니다.
-SYNONYMS: dict[str, list[str]] = {
-    "SQL": ["SQL", "MySQL", "MS-SQL", "MSSQL", "Oracle", "PostgreSQL", "쿼리", "DB", "데이터베이스"],
+# ---------------------------------------------------------------------------
+# 키워드 사전
+# ---------------------------------------------------------------------------
+# ① 기술 스택: 이 중 하나라도 원문에 있으면 '언급' (단어 기준)
+TECH_SYNONYMS: dict[str, list[str]] = {
+    "SQL": ["SQL", "MySQL", "MS-SQL", "MSSQL", "Oracle", "PostgreSQL", "쿼리"],
     "PostgreSQL": ["PostgreSQL", "Postgres", "포스트그레"],
-    "Git": ["Git", "GitHub", "GitLab", "깃허브", "깃", "PR", "Pull Request"],
+    "DB": ["DB", "데이터베이스", "MySQL", "Oracle", "PostgreSQL", "MS-SQL"],
+    "Git": ["Git", "GitHub", "GitLab", "깃허브", "깃랩"],
     "Python": ["Python", "파이썬"],
     "Django": ["Django", "장고", "DRF"],
-    "Docker": ["Docker", "도커", "컨테이너"],
-    "Linux": ["Linux", "리눅스"],
-    "Redis": ["Redis", "레디스", "캐시"],
-    "Celery": ["Celery", "비동기 작업", "작업 큐"],
-    "API": ["API", "REST", "ajax", "연동", "통신"],
-    "테스트 코드": ["테스트", "JUnit", "pytest", "단위 테스트"],
-    "AI 코딩 도구": ["Claude", "Cursor", "Copilot", "ChatGPT", "AI 도구"],
+    "Docker": ["Docker", "도커"],
+    "Linux": ["Linux", "리눅스", "Ubuntu", "우분투"],
+    "Redis": ["Redis", "레디스"],
+    "Celery": ["Celery"],
+    "API": ["API", "REST", "ajax"],
+    "AWS": ["AWS", "EC2", "S3", "RDS"],
+    "AI 코딩 도구": ["Claude", "Cursor", "Copilot", "ChatGPT", "AI 도구", "AI 코딩"],
+    "테스트 코드": ["테스트 코드", "JUnit", "pytest", "단위 테스트"],
 }
+
+# ② 역량·업무 키워드를 이루는 낱말: 대상(무엇을)과 행동(어떻게 했다)
+TARGET_SYNONYMS: dict[str, list[str]] = {
+    "서버": ["서버", "EC2", "인스턴스", "컨테이너", "Docker", "도커"],
+    "데이터": ["데이터"],
+    "정합성": ["정합성", "중복", "누락", "불일치", "무결성"],
+    "이슈": ["이슈", "장애", "오류", "에러", "버그", "문제"],
+    "운영": ["운영", "서비스"],
+    "성능": ["성능", "속도", "응답 시간", "지연"],
+    "조회": ["조회", "검색", "쿼리"],
+    "마케팅": ["마케팅", "광고", "캠페인"],
+    "광고": ["광고", "마케팅", "캠페인"],
+}
+ACTION_SYNONYMS: dict[str, list[str]] = {
+    "운영": ["운영", "배포", "관리", "모니터링", "구축", "올려", "띄워"],
+    "배포": ["배포", "EC2", "서버에 올", "deploy", "CI/CD"],
+    "대응": ["대응", "해결", "처리", "복구", "조치"],
+    "개선": ["개선", "단축", "줄였", "줄이", "향상", "최적화", "빨라"],
+    "연동": ["연동", "연결", "호출", "통신", "붙였"],
+    "검증": ["검증", "확인", "테스트", "체크"],
+    "협업": ["협업", "팀원", "함께", "리뷰", "PR", "브랜치", "공동"],
+    "설계": ["설계", "모델링", "ERD", "테이블", "스키마"],
+    "튜닝": ["튜닝", "인덱스", "최적화", "개선"],
+}
+# 키워드에 붙어도 의미가 없는 낱말 (예: 'AI 코딩 도구 활용', '외부 API 연동', '광고·마케팅 도메인')
+FILLER_WORDS = {"활용", "사용", "경험", "능력", "역량", "외부", "관련", "도메인", "실무", "기반", "및"}
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +203,7 @@ class MissingPart(str, Enum):
 
 
 class RequirementResult(BaseModel):
-    """요건 1개 판정 → requirement_results + evidences(quote)."""
+    """문항 1개 기준 요건 판정."""
 
     kind: RequirementKind
     keyword: str
@@ -180,11 +215,11 @@ class RequirementResult(BaseModel):
 
 class Segment(BaseModel):
     type: Literal["keep", "delete", "add"]
-    text: str
+    text: str  # keep 은 원문 줄바꿈을 그대로 포함
 
 
 class Suggestion(BaseModel):
-    """문장 단위 첨삭 1건 = '왜 이렇게 고쳤나요' 카드 1장 → revision_suggestions."""
+    """문장 단위 첨삭 1건 → revision_suggestions."""
 
     change_type: Literal["REPLACE", "DELETE", "ADD"]
     before_text: str | None
@@ -215,16 +250,41 @@ class QuestionFeedback(BaseModel):
     segments: list[Segment]
     suggestions: list[Suggestion]
     cards: list[ReasonCard]
-    requirements: list[RequirementResult]  # 정렬: 필수 누락 → 필수 보완 → 우대 … → 충족
-    coverage: dict[str, Coverage]  # kind → 언급 수 (예: REQUIRED 4개 중 3개)
+    requirements: list[RequirementResult]  # 정렬: 필수 누락 → 필수 보완 → 담당 업무 → 우대 → 인재상 → 충족
+    coverage: dict[str, Coverage]
     original_char_count: int
     char_count: int
     char_limit: int | None
     over_limit: bool
 
 
+class OverallRequirement(BaseModel):
+    """요건 1개의 자소서 전체 판정 → DB requirement_results (분석 1건 × 요건 1개)."""
+
+    kind: RequirementKind
+    keyword: str
+    verdict: Verdict  # 모든 문항 중 가장 좋은 판정
+    question_id: str | None = None  # 그 판정이 나온 문항
+    quote: str | None = None  # → evidences.quote
+    missing_parts: list[MissingPart] = []
+    feedback: str = ""  # → requirement_results.feedback
+    mentioned_in: list[str] = []  # 언급된(충족·보완) 문항 id 전부
+
+
+class OverallResult(BaseModel):
+    """자소서 전체 종합 → DB analyses(matched_count·evaluated_count·match_rate) + requirement_results."""
+
+    requirements: list[OverallRequirement]
+    coverage: dict[str, Coverage]
+    matched_count: int  # 충족 요건 수
+    mentioned_count: int  # 충족 + 보완 필요
+    evaluated_count: int  # 평가한 요건 수
+    match_rate: float  # 충족률 % (matched / evaluated)
+
+
 class FeedbackResponse(BaseModel):
-    results: list[QuestionFeedback]
+    results: list[QuestionFeedback]  # 문항별 (첨삭 화면)
+    overall: OverallResult  # 자소서 전체 (요건 분석 화면·DB 저장)
 
 
 class FeedbackServiceError(Exception):
@@ -239,7 +299,7 @@ class _LLMCheck(BaseModel):
     verdict: Verdict
     quote: str = Field(description="판단 근거가 된 원문 문장을 한 글자도 바꾸지 말고 복사. 없으면 빈 문자열")
     missing_parts: list[MissingPart]
-    feedback: str = Field(description="수정 방향 한 문장, 40자 이내. 충족이면 빈 문자열")
+    feedback: str = Field(description="수정 방향 한 문장, 40자 이내. 충족·누락이면 빈 문자열")
 
 
 class _LLMEdit(BaseModel):
@@ -322,6 +382,129 @@ async def _call_gemini(contents: str) -> _LLMResult:
 
 
 # ---------------------------------------------------------------------------
+# 문장 나누기 (원문 위치를 기억해서 줄바꿈을 보존)
+# ---------------------------------------------------------------------------
+# 마침표·물음표·느낌표 뒤에 공백이나 줄 끝이 와야 문장 끝 ('readme.md', '3.5' 는 안 자름)
+_SENTENCE_END = re.compile(r"[.!?]+[\"'”’)]*(?=\s|$)")
+
+
+def sentence_spans(text: str) -> list[tuple[int, int]]:
+    """원문에서 문장마다 (시작, 끝) 위치. 줄바꿈도 문장 경계로 봅니다."""
+    spans: list[tuple[int, int]] = []
+
+    def add(start: int, end: int) -> None:
+        chunk = text[start:end]
+        if chunk.strip():
+            lead = len(chunk) - len(chunk.lstrip())
+            trail = len(chunk) - len(chunk.rstrip())
+            spans.append((start + lead, end - trail))
+
+    for line in re.finditer(r"[^\n]+", text):
+        cursor = line.start()
+        for end in _SENTENCE_END.finditer(line.group()):
+            add(cursor, line.start() + end.end())
+            cursor = line.start() + end.end()
+        add(cursor, line.end())
+    return spans
+
+
+def split_sentences(text: str) -> list[str]:
+    return [text[s:e] for s, e in sentence_spans(text)]
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[\s\"'“”‘’.,!?·/()\-_]", "", s).lower()
+
+
+def find_sentence(target: str, sentences: list[str]) -> int | None:
+    """Gemini 가 인용한 문장이 원문 몇 번째 문장인지 찾습니다. 없으면 None (= 지어낸 인용)."""
+    t = _norm(target)
+    if not t:
+        return None
+    best_i, best_ratio = None, 0.0
+    for i, s in enumerate(sentences):
+        n = _norm(s)
+        if t == n:
+            return i
+        ratio = difflib.SequenceMatcher(a=t, b=n, autojunk=False).ratio()
+        if ratio > best_ratio:
+            best_i, best_ratio = i, ratio
+    return best_i if best_ratio >= SENTENCE_MATCH_RATIO else None
+
+
+def _clip(text: str, limit: int) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+# ---------------------------------------------------------------------------
+# 키워드 확인: 기술 스택(단어) / 역량·업무(대상 + 행동)
+# ---------------------------------------------------------------------------
+def _term_in(term: str, text: str) -> bool:
+    """영어 용어는 단어 단위로(예: 'PR' 이 'Spring' 에 걸리지 않게), 한글 용어는 포함 여부로 찾습니다."""
+    if re.fullmatch(r"[A-Za-z0-9 .+#/\-]+", term):
+        return re.search(rf"(?<![A-Za-z]){re.escape(term)}(?![A-Za-z])", text, re.IGNORECASE) is not None
+    return _norm(term) in _norm(text)
+
+
+def _tech_terms(word: str) -> list[str] | None:
+    """기술 스택이면 동의어 목록, 아니면 None."""
+    for key, syns in TECH_SYNONYMS.items():
+        if _norm(key) == _norm(word) or _norm(word) in {_norm(s) for s in syns}:
+            return [key, *syns]
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9 .+#\-]*", word.strip()):  # 사전에 없는 영어 기술명 (예: Kafka)
+        return [word.strip()]
+    return None
+
+
+class KeywordRule(BaseModel):
+    """키워드 한 조각을 확인하는 규칙."""
+
+    kind: Literal["TECH", "COMPETENCY"]
+    terms: list[str] = []  # TECH: 이 중 하나만 있으면 됨
+    targets: list[list[str]] = []  # COMPETENCY: 각 그룹에서 하나씩 모두 필요 (대상)
+    actions: list[str] = []  # COMPETENCY: 이 중 하나 필요 (행동). 비어 있으면 대상만 확인
+
+
+def keyword_rules(keyword: str) -> list[KeywordRule]:
+    """'Docker·Linux 서버 운영' → [TECH(Docker), COMPETENCY(대상 Linux·서버 + 행동 운영)]. 조각 중 하나만 맞으면 언급."""
+    rules: list[KeywordRule] = []
+    for part in (p.strip() for p in re.split(r"[·/,]|\(|\)| 및 ", keyword)):
+        words = [w for w in part.split() if w and w not in FILLER_WORDS]
+        if not words:
+            continue
+        whole = _tech_terms(" ".join(words))
+        if whole is not None:
+            rules.append(KeywordRule(kind="TECH", terms=whole))
+            continue
+        actions: list[str] = []
+        if words[-1] in ACTION_SYNONYMS and (len(words) > 1 or words[-1] not in TARGET_SYNONYMS):
+            actions = ACTION_SYNONYMS[words[-1]]
+            words = words[:-1]
+        targets = [_tech_terms(w) or TARGET_SYNONYMS.get(w, [w]) for w in words]
+        rules.append(KeywordRule(kind="COMPETENCY", targets=targets, actions=actions))
+    return rules
+
+
+def _rule_in_sentence(rule: KeywordRule, sentence: str) -> bool:
+    if rule.kind == "TECH":
+        return any(_term_in(t, sentence) for t in rule.terms)
+    has_targets = all(any(_term_in(t, sentence) for t in group) for group in rule.targets)
+    has_action = not rule.actions or any(_term_in(a, sentence) for a in rule.actions)
+    return has_targets and has_action
+
+
+def find_keyword_sentence(keyword: str, sentences: list[str]) -> str | None:
+    """키워드 규칙에 맞는 첫 원문 문장. 역량·업무는 대상과 행동이 '같은 문장'에 있어야 합니다."""
+    rules = keyword_rules(keyword)
+    return next((s for s in sentences if any(_rule_in_sentence(r, s) for r in rules)), None)
+
+
+def keyword_in_text(keyword: str, text: str) -> bool:
+    return find_keyword_sentence(keyword, split_sentences(text)) is not None
+
+
+# ---------------------------------------------------------------------------
 # 프롬프트 구성
 # ---------------------------------------------------------------------------
 def build_user_prompt(q: QuestionInput, posting: JobPosting, experiences: list[Experience]) -> str:
@@ -345,73 +528,15 @@ def build_user_prompt(q: QuestionInput, posting: JobPosting, experiences: list[E
 
 
 # ---------------------------------------------------------------------------
-# 문장·키워드 유틸
-# ---------------------------------------------------------------------------
-_SENTENCE_RE = re.compile(r"[^\n.!?]*[.!?]+[\"'”’)]*|[^\n.!?]+")
-
-
-def split_sentences(text: str) -> list[str]:
-    return [s.strip() for s in _SENTENCE_RE.findall(text) if s.strip()]
-
-
-def _norm(s: str) -> str:
-    return re.sub(r"[\s\"'“”‘’.,!?·/()\-_]", "", s).lower()
-
-
-def find_sentence(target: str, sentences: list[str]) -> int | None:
-    """Gemini 가 인용한 문장이 원문 몇 번째 문장인지 찾습니다. 없으면 None (= 지어낸 인용)."""
-    t = _norm(target)
-    if not t:
-        return None
-    best_i, best_ratio = None, 0.0
-    for i, s in enumerate(sentences):
-        n = _norm(s)
-        if t == n:
-            return i
-        ratio = difflib.SequenceMatcher(a=t, b=n, autojunk=False).ratio()
-        if ratio > best_ratio:
-            best_i, best_ratio = i, ratio
-    return best_i if best_ratio >= SENTENCE_MATCH_RATIO else None
-
-
-def keyword_terms(keyword: str) -> list[str]:
-    """키워드 + 동의어. 'PostgreSQL·SQL', 'Celery·Redis' 처럼 묶인 키워드는 쪼개서 각각 찾습니다."""
-    parts = [p.strip() for p in re.split(r"[·/,]| 및 |\(|\)", keyword) if p.strip()]
-    terms = set(parts) | {keyword}
-    for part in parts:
-        for key, syns in SYNONYMS.items():
-            if _norm(key) == _norm(part) or _norm(key) in _norm(part):
-                terms.update(syns)
-    return [t for t in terms if len(_norm(t)) >= 2]
-
-
-def _term_in(term: str, text: str) -> bool:
-    """영어 용어는 단어 단위로(예: 'PR' 이 'Spring' 에 걸리지 않게), 한글 용어는 포함 여부로 찾습니다."""
-    if re.fullmatch(r"[A-Za-z0-9 .+#\-]+", term):
-        return re.search(rf"(?<![A-Za-z]){re.escape(term)}(?![A-Za-z])", text, re.IGNORECASE) is not None
-    return _norm(term) in _norm(text)
-
-
-def keyword_in_text(keyword: str, text: str) -> bool:
-    return any(_term_in(t, text) for t in keyword_terms(keyword))
-
-
-def find_keyword_sentence(keyword: str, sentences: list[str]) -> str | None:
-    """키워드(동의어 포함)가 처음 나오는 원문 문장."""
-    terms = keyword_terms(keyword)
-    return next((s for s in sentences if any(_term_in(t, s) for t in terms)), None)
-
-
-def _clip(text: str, limit: int) -> str:
-    text = text.strip()
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
-
-
-# ---------------------------------------------------------------------------
-# 후처리: 판정 검증 · 첨삭 적용 · 카드 · 정렬
+# 후처리: 판정 검증
 # ---------------------------------------------------------------------------
 _KIND_ORDER = {RequirementKind.REQUIRED: 0, RequirementKind.DUTY: 1, RequirementKind.PREFERRED: 2, RequirementKind.TALENT: 3}
 _VERDICT_ORDER = {Verdict.MISSING: 0, Verdict.NEEDS_WORK: 1, Verdict.MET: 2}
+
+
+def _priority(r: RequirementResult | OverallRequirement) -> tuple[bool, int, int]:
+    """정렬 순서: 미충족 먼저 → 종류(필수·담당 업무·우대·인재상) → 누락이 보완보다 먼저 → 충족은 맨 뒤."""
+    return (r.verdict == Verdict.MET, _KIND_ORDER[r.kind], _VERDICT_ORDER[r.verdict])
 
 
 def build_requirement_results(
@@ -430,35 +555,29 @@ def build_requirement_results(
             else:
                 logger.warning("원문에 없는 인용 무시 (%s): %s", kw, c.quote[:40])
         keyword_sentence = find_keyword_sentence(kw, sentences)
-        mentioned = keyword_sentence is not None or quote is not None
 
-        # 서버 검증: 근거 문장도 키워드도 없는데 충족/보완이면 → 누락,
-        #            원문에 키워드가 있는데 누락이면 → 보완 필요 (동의어 처리)
-        if verdict != Verdict.MISSING and not mentioned:
+        # 서버 검증
+        # - 근거 문장도 규칙에 맞는 문장도 없는데 충족·보완 → 누락 (지어낸 판정)
+        # - Gemini 는 누락이라 했지만 규칙(기술 단어 / 대상+행동)에 맞는 문장이 있으면 → 보완 필요
+        # - 충족인데 근거 문장이 없으면 → 보완 필요
+        if verdict != Verdict.MISSING and quote is None and keyword_sentence is None:
             verdict = Verdict.MISSING
-        elif verdict == Verdict.MISSING and mentioned:
+        elif verdict == Verdict.MISSING and keyword_sentence is not None:
             verdict = Verdict.NEEDS_WORK
         if verdict == Verdict.MET and quote is None:
             verdict = Verdict.NEEDS_WORK
-
         if verdict == Verdict.NEEDS_WORK and quote is None:
-            quote = keyword_sentence  # 동의어로 찾은 문장을 근거로 보여줌
+            quote = keyword_sentence
 
         parts = list(dict.fromkeys(c.missing_parts)) if c else []
         if verdict == Verdict.MET:
-            parts = []
+            parts, feedback = [], ""
         elif verdict == Verdict.MISSING:
-            parts = [MissingPart.WHERE, MissingPart.HOW, MissingPart.RESULT]
-        elif not parts:  # 보완 필요인데 빠진 항목이 비어 있으면 → 행동·결과 보완으로 봄
-            parts = [MissingPart.HOW, MissingPart.RESULT]
-
-        feedback = _clip(c.feedback, FEEDBACK_MAX) if c and c.feedback.strip() else ""
-        if verdict == Verdict.MET:
-            feedback = ""
-        elif verdict == Verdict.NEEDS_WORK and (not feedback or (c and c.verdict == Verdict.MISSING)):
-            feedback = DEFAULT_NEEDS_FEEDBACK
-        elif verdict == Verdict.MISSING and not feedback:
-            feedback = "관련 경험이 있다면 경험 공간에 추가하세요"
+            parts, feedback = [MissingPart.WHERE, MissingPart.HOW, MissingPart.RESULT], MISSING_FEEDBACK
+        else:
+            parts = parts or [MissingPart.HOW, MissingPart.RESULT]
+            llm_feedback = c.feedback.strip() if c and c.verdict == Verdict.NEEDS_WORK else ""
+            feedback = _clip(llm_feedback, FEEDBACK_MAX) if llm_feedback else DEFAULT_NEEDS_FEEDBACK
         results.append(
             RequirementResult(
                 kind=kind,
@@ -469,14 +588,26 @@ def build_requirement_results(
                 feedback=feedback,
             )
         )
-    results.sort(key=lambda r: (_VERDICT_ORDER[r.verdict] == 2, _KIND_ORDER[r.kind], _VERDICT_ORDER[r.verdict]))
+    results.sort(key=_priority)
     return results
+
+
+# ---------------------------------------------------------------------------
+# 후처리: 첨삭 검증 · 적용
+# ---------------------------------------------------------------------------
+_FACT_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+#.\-]*|\d+(?:\.\d+)?")
+
+
+def _lost_facts(before: str, after: str) -> list[str]:
+    """바꾸기 전 문장에 있던 기술명·숫자 중 바꾼 뒤에 사라진 것."""
+    after_norm = after.lower()
+    return [t for t in dict.fromkeys(_FACT_TOKEN.findall(before)) if len(t) >= 2 and t.lower() not in after_norm]
 
 
 def build_suggestions(
     edits: list[_LLMEdit], sentences: list[str], experiences: list[Experience]
 ) -> tuple[list[Suggestion], dict[int, Suggestion], dict[int, list[Suggestion]]]:
-    """첨삭을 원문 문장에 맞춰 검증합니다. 원문에 없는 문장을 고치라는 첨삭은 버립니다."""
+    """첨삭을 원문 문장에 맞춰 검증합니다. 원문에 없는 문장, 사실을 지우는 다듬기는 버립니다."""
     sources = {e.id: e.source for e in experiences}
     suggestions: list[Suggestion] = []
     replace_at: dict[int, Suggestion] = {}  # 문장 번호 → 바꾸기/삭제
@@ -508,12 +639,16 @@ def build_suggestions(
             if idx is None or idx in replace_at:
                 logger.warning("원문에 없는 문장 첨삭 무시: %s", e.before[:40])
                 continue
+            lost = _lost_facts(sentences[idx], after or "")
+            if lost:  # 다듬다가 기술명·수치를 지우면 버림 (삭제도 마찬가지)
+                logger.warning("기술명·수치를 지우는 첨삭 무시 %s: %s", lost, sentences[idx][:40])
+                continue
             s = Suggestion(
                 change_type="REPLACE" if after else "DELETE", before_text=sentences[idx], after_text=after, **common
             )
             replace_at[idx] = s
         elif after:
-            idx = find_sentence(e.insert_after, sentences) if e.insert_after.strip() else len(sentences) - 1
+            idx = find_sentence(e.insert_after, sentences) if e.insert_after.strip() else None
             if idx is None:
                 idx = len(sentences) - 1
             s = Suggestion(change_type="ADD", before_text=None, after_text=after, **common)
@@ -525,34 +660,53 @@ def build_suggestions(
 
 
 def apply_suggestions(
-    sentences: list[str], replace_at: dict[int, Suggestion], insert_after: dict[int, list[Suggestion]]
+    text: str, replace_at: dict[int, Suggestion], insert_after: dict[int, list[Suggestion]]
 ) -> tuple[str, list[Segment]]:
+    """원문에 첨삭을 적용합니다. 문장 사이의 줄바꿈·공백은 원문 그대로 둡니다."""
+    spans = sentence_spans(text)
     segments: list[Segment] = []
-    revised: list[str] = []
+    out: list[str] = []
+    keep_start: int | None = None  # 이어지는 '그대로' 문장 묶음의 시작 위치
+    keep_end = 0
+    prev_end = 0
 
-    def push(seg_type: Literal["keep", "delete", "add"], text: str) -> None:
-        if segments and segments[-1].type == seg_type == "keep":
-            segments[-1].text += " " + text
-        else:
-            segments.append(Segment(type=seg_type, text=text))
+    def flush_keep() -> None:
+        nonlocal keep_start
+        if keep_start is not None:
+            segments.append(Segment(type="keep", text=text[keep_start:keep_end]))
+            keep_start = None
 
-    for i, s in enumerate(sentences):
+    for i, (start, end) in enumerate(spans):
+        out.append(text[prev_end:start])  # 문장 사이 공백·줄바꿈
+        prev_end = end
+        sentence = text[start:end]
         if i in replace_at:
-            push("delete", s)
+            flush_keep()
+            segments.append(Segment(type="delete", text=sentence))
             if replace_at[i].after_text:
-                push("add", replace_at[i].after_text)
-                revised.append(replace_at[i].after_text)
+                segments.append(Segment(type="add", text=replace_at[i].after_text))
+                out.append(replace_at[i].after_text)
         else:
-            push("keep", s)
-            revised.append(s)
+            if keep_start is None:
+                keep_start = start
+            keep_end = end
+            out.append(sentence)
         for add in insert_after.get(i, []):
-            push("add", add.after_text or "")
-            revised.append(add.after_text or "")
-    return " ".join(revised), segments
+            flush_keep()
+            segments.append(Segment(type="add", text=add.after_text or ""))
+            out.append(" " + (add.after_text or ""))
+    flush_keep()
+    out.append(text[prev_end:])
+    revised = re.sub(r"[ \t]{2,}", " ", "".join(out))
+    revised = re.sub(r"\n[ \t]+", "\n", revised).strip()
+    return revised, segments
 
 
-def build_cards(suggestions: list[Suggestion], results: list[RequirementResult]) -> list[ReasonCard]:
-    """'왜 이렇게 고쳤나요' 카드: 첨삭 카드 + 필수·담당 업무 누락 카드. 최대 MAX_EDITS + 1 장."""
+# ---------------------------------------------------------------------------
+# 후처리: 카드 · 요건 반영 · 종합
+# ---------------------------------------------------------------------------
+def build_cards(suggestions: list[Suggestion], missing: list[tuple[RequirementKind, str]] = ()) -> list[ReasonCard]:
+    """'왜 이렇게 고쳤나요' 카드: 첨삭 카드 + 이 문항에 배정된 누락 카드."""
     cards = [
         ReasonCard(
             type=s.reason_type,
@@ -561,42 +715,97 @@ def build_cards(suggestions: list[Suggestion], results: list[RequirementResult])
         )
         for s in suggestions
     ]
-    for r in results:
-        if len(cards) > MAX_EDITS:
-            break
-        if r.verdict == Verdict.MISSING and r.kind in (RequirementKind.REQUIRED, RequirementKind.DUTY):
-            cards.append(
-                ReasonCard(
-                    type=ReasonType.MISSING,
-                    title=f"'{_clip(r.keyword, CARD_KEYWORD_MAX)}' 요건은 자료에서 찾지 못했어요",
-                    note=MISSING_CARD_NOTE,
-                )
+    for _, kw in missing:
+        cards.append(
+            ReasonCard(
+                type=ReasonType.MISSING,
+                title=f"'{_clip(kw, CARD_KEYWORD_MAX)}' 요건은 자료에서 찾지 못했어요",
+                note=MISSING_CARD_NOTE,
             )
+        )
     return cards
 
 
-def build_coverage(results: list[RequirementResult]) -> dict[str, Coverage]:
+def build_coverage(results: list[RequirementResult] | list[OverallRequirement]) -> dict[str, Coverage]:
     coverage: dict[str, Coverage] = {}
     for kind in RequirementKind:
         items = [r for r in results if r.kind == kind]
         if items:
-            coverage[kind.value] = Coverage(
-                total=len(items), mentioned=sum(r.verdict != Verdict.MISSING for r in items)
-            )
+            coverage[kind.value] = Coverage(total=len(items), mentioned=sum(r.verdict != Verdict.MISSING for r in items))
     return coverage
+
+
+def aggregate_results(posting: JobPosting, questions: list[QuestionFeedback]) -> OverallResult:
+    """요건 전체 × 문항 전체: 요건마다 모든 문항 중 가장 좋은 판정을 고릅니다. (Gemini 재호출 없음)
+
+    - 판정 우선순위: 충족 > 보완 필요 > 누락
+    - 같은 판정이면 근거 문장이 있는 문항, 그다음 앞 문항을 고릅니다.
+    """
+    overall: list[OverallRequirement] = []
+    for kind, kw in posting.requirements():
+        candidates = [
+            (q.id, r) for q in questions for r in q.requirements if r.kind == kind and _norm(r.keyword) == _norm(kw)
+        ]
+        mentioned_in = [qid for qid, r in candidates if r.verdict != Verdict.MISSING]
+        if not candidates:
+            overall.append(OverallRequirement(kind=kind, keyword=kw, verdict=Verdict.MISSING, feedback=MISSING_FEEDBACK))
+            continue
+        qid, best = max(
+            enumerate(candidates),
+            key=lambda item: (_VERDICT_ORDER[item[1][1].verdict], item[1][1].quote is not None, -item[0]),
+        )[1]
+        overall.append(
+            OverallRequirement(
+                kind=kind,
+                keyword=kw,
+                verdict=best.verdict,
+                question_id=qid if best.verdict != Verdict.MISSING else None,
+                quote=best.quote,
+                missing_parts=best.missing_parts,
+                feedback=best.feedback,
+                mentioned_in=mentioned_in,
+            )
+        )
+    overall.sort(key=_priority)
+
+    evaluated = len(overall)
+    matched = sum(r.verdict == Verdict.MET for r in overall)
+    return OverallResult(
+        requirements=overall,
+        coverage=build_coverage(overall),
+        matched_count=matched,
+        mentioned_count=sum(r.verdict != Verdict.MISSING for r in overall),
+        evaluated_count=evaluated,
+        match_rate=round(matched / evaluated * 100, 2) if evaluated else 0.0,
+    )
+
+
+def assign_missing_cards(questions: list[QuestionFeedback], overall: OverallResult) -> None:
+    """자소서 전체에서 누락인 필수·담당 업무 요건만, 문항마다 MAX_MISSING_CARDS_PER_QUESTION 장씩 나눠 붙입니다.
+
+    다른 문항에 언급된 요건은 누락 카드를 만들지 않고, 같은 요건을 여러 문항에 반복하지 않습니다.
+    """
+    missing = [
+        (r.kind, r.keyword)
+        for r in overall.requirements
+        if r.verdict == Verdict.MISSING and r.kind in (RequirementKind.REQUIRED, RequirementKind.DUTY)
+    ]
+    for i, q in enumerate(questions):
+        start = i * MAX_MISSING_CARDS_PER_QUESTION
+        q.cards = build_cards(q.suggestions, missing[start : start + MAX_MISSING_CARDS_PER_QUESTION])
 
 
 # ---------------------------------------------------------------------------
 # 진입점
 # ---------------------------------------------------------------------------
 async def review_question(q: QuestionInput, posting: JobPosting, experiences: list[Experience]) -> QuestionFeedback:
-    """문항 1개를 판정·첨삭합니다. ('첨삭 반영하고 재분석' 시 문항 1개만 보내도 됩니다)"""
+    """문항 1개를 판정·첨삭합니다."""
     sentences = split_sentences(q.answer)
     llm = await _call_gemini(build_user_prompt(q, posting, experiences))
 
     results = build_requirement_results(posting, llm.checks, q.answer, sentences)
     suggestions, replace_at, insert_after = build_suggestions(llm.edits, sentences, experiences)
-    revised, segments = apply_suggestions(sentences, replace_at, insert_after)
+    revised, segments = apply_suggestions(q.answer, replace_at, insert_after)
 
     return QuestionFeedback(
         id=q.id,
@@ -605,7 +814,7 @@ async def review_question(q: QuestionInput, posting: JobPosting, experiences: li
         revised_answer=revised,
         segments=segments,
         suggestions=suggestions,
-        cards=build_cards(suggestions, results),
+        cards=build_cards(suggestions),  # 누락 카드는 전체 종합 후 assign_missing_cards 에서 붙임
         requirements=results,
         coverage=build_coverage(results),
         original_char_count=len(q.answer),
@@ -616,10 +825,17 @@ async def review_question(q: QuestionInput, posting: JobPosting, experiences: li
 
 
 async def generate_feedback(req: FeedbackRequest) -> FeedbackResponse:
+    """모든 문항을 첨삭하고(최대 MAX_CONCURRENT_QUESTIONS 개 동시), 자소서 전체 결과를 종합합니다.
+
+    '첨삭 반영하고 재분석' 은 문항 1개만 보내도 됩니다. (그 문항 기준으로 종합)
+    """
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_QUESTIONS)
 
     async def run(q: QuestionInput) -> QuestionFeedback:
         async with semaphore:
             return await review_question(q, req.posting, req.experiences)
 
-    return FeedbackResponse(results=list(await asyncio.gather(*(run(q) for q in req.questions))))
+    results = list(await asyncio.gather(*(run(q) for q in req.questions)))
+    overall = aggregate_results(req.posting, results)
+    assign_missing_cards(results, overall)
+    return FeedbackResponse(results=results, overall=overall)
