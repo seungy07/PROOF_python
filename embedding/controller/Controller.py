@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from embedding.service import Service
 
@@ -8,38 +8,43 @@ router = APIRouter(prefix="/embedding", tags=["embedding"])
 
 class DocumentRequest(BaseModel):
     version_id: int
-    s3_key: str  # S3 연동 전이라 지금은 로컬 파일 경로
+    s3_key: str
 
 
 class PostingRequest(BaseModel):
     posting_id: int
-    s3_key: str | None = None  # 공고 파일이 있을 때만 (S3 연동 전이라 지금은 로컬 경로). 없으면 description 사용
+    s3_key: str | None = None
+    posting_version: int | None = Field(default=None, gt=0)
 
 
 class SearchRequest(BaseModel):
     query: str
-    version_ids: list[int]  # 사용자가 고른 자료 버전
+    version_ids: list[int]
     limit: int = 3
 
 
-# 1) 사용자 자료 -> 청크 임베딩 저장
+# 사용자 자료를 청킹하고 임베딩을 저장한다.
 @router.post("/documents")
 def ingest_document(req: DocumentRequest) -> dict:
     return Service.ingest_doc(req.s3_key, req.version_id)
 
 
-# 2) 공고 -> 요건 추출·임베딩 저장 (자바가 버전을 올린 뒤 호출)
+# 게시된 공고를 분석하고 해당 버전에 결과를 저장한다.
 @router.post("/postings")
 def ingest_posting(req: PostingRequest) -> dict:
     try:
-        return Service.ingest_posting(req.s3_key, req.posting_id)
-    except Service.VersionConflict as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except Service.PostingTextMissing as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return Service.ingest_posting(
+            path=req.s3_key,
+            posting_id=req.posting_id,
+            posting_version=req.posting_version,
+        )
+    except Service.VersionConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except Service.PostingTextMissing as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-# 3) 질문 -> 고른 자료 버전 안에서 유사 청크 검색
+# 사용자가 선택한 자료 버전 안에서 유사 문단을 찾는다.
 @router.post("/search")
 def search(req: SearchRequest) -> list[dict]:
     return Service.search_chunks(req.query, req.version_ids, req.limit)

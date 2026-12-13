@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, PositiveInt
 
 from rag import Service
 
@@ -7,15 +7,42 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 
 
 class RecommendationRequest(BaseModel):
-    version_ids: list[int]  # 사용자가 고른 자료 버전 (이력서·포트폴리오는 하나씩, 깃은 여러 개)
+    version_ids: list[int]
 
 
-# 1) 사용자 자료 -> 가까운 공고 5개 -> 요건 충족률 계산 -> 매칭률 높은 순
+class PostingMatchRequest(BaseModel):
+    user_id: PositiveInt
+    posting_id: PositiveInt
+    posting_version: PositiveInt
+    version_ids: list[PositiveInt] = Field(min_length=1)
+
+
+# 자료를 기준으로 추천 공고와 공고별 매칭률을 반환한다.
 @router.post("/recommendations")
 def recommend(req: RecommendationRequest) -> dict:
     try:
         return Service.recommend_postings(req.version_ids)
-    except Service.InvalidVersions as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Service.RecommendationFailed as e:
-        raise HTTPException(status_code=502, detail=str(e))
+    except Service.InvalidVersions as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Service.RecommendationFailed as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+# Spring이 지정한 공고 한 건을 선택한 자료와 비교한다.
+@router.post("/posting-match")
+def posting_match(req: PostingMatchRequest) -> dict:
+    try:
+        return Service.compare_posting(
+            user_id=req.user_id,
+            posting_id=req.posting_id,
+            posting_version=req.posting_version,
+            version_ids=req.version_ids,
+        )
+    except Service.InvalidVersions as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Service.PostingUnavailable as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except Service.PostingMatchConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except Service.RecommendationFailed as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
