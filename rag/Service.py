@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
 import psycopg
@@ -16,6 +17,9 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 DATABASE_URL = os.getenv("DATABASE_URL")
+
+# 추천 후보 공고를 동시에 판정할 최대 Gemini 요청 수
+JUDGE_WORKERS = 5
 
 
 class InvalidVersions(Exception):
@@ -230,7 +234,7 @@ def index_judgements(
     }
 
 
-# 두 흐름 모두 원문에서 확인한 근거를 기준으로 공고의 매칭률을 계산한다.
+# 원문에서 확인한 근거를 기준으로 공고의 매칭률을 계산한다.
 def evaluate_posting(
     requirements: list[tuple],
     judgements: dict[int, Judgement],
@@ -351,43 +355,105 @@ def save_results(conn, analysis_id: int, results: list[tuple]) -> None:
             )
 
 
-def score_posting(
+# 같은 회원·공고 버전·자료 버전 묶음으로 완료된 분석이 있으면 가장 최근 ID를 찾는다.
+def find_saved_analysis(
     conn,
     user_id: int,
-    recommendation_id: int,
+    posting_id: int,
+    posting_version: int,
     version_ids: list[int],
-    posting: tuple,
-    requirements: list[tuple],
-    judgements: dict[int, Judgement],
-    chunks: list[tuple],
-) -> dict | None:
-    posting_id, posting_version, _ = posting
+) -> int | None:
+    row = conn.execute(
+        """
+        SELECT id
+        FROM analyses
+        WHERE user_id = %s
+          AND posting_id = %s
+          AND posting_version = %s
+          AND status = 'DONE'
+          AND version_ids @> %s
+          AND version_ids <@ %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (user_id, posting_id, posting_version, Jsonb(version_ids), Jsonb(version_ids)),
+    ).fetchone()
+    return row[0] if row else None
 
-    try:
-        rows, matched, evaluated, match_rate = evaluate_posting(
-            requirements, judgements, chunks
-        )
-    except RecommendationFailed as error:
-        save_analysis(
-            conn, user_id, recommendation_id, version_ids, posting_id,
-            posting_version, "FAILED", "RETRIEVE", error=str(error),
-        )
-        return None
 
-    analysis_id = save_analysis(
-        conn, user_id, recommendation_id, version_ids, posting_id,
-        posting_version, "DONE", "DONE", matched, evaluated, match_rate,
-    )
-    save_results(conn, analysis_id, rows)
+def load_saved_summary(conn, analysis_id: int) -> dict:
+    posting_id, posting_version, match_rate, matched, evaluated = conn.execute(
+        """
+        SELECT posting_id, posting_version, match_rate, matched_count, evaluated_count
+        FROM analyses
+        WHERE id = %s
+        """,
+        (analysis_id,),
+    ).fetchone()
 
     return {
         "analysis_id": analysis_id,
         "posting_id": posting_id,
         "posting_version": posting_version,
-        "match_rate": match_rate,
+        "match_rate": None if match_rate is None else float(match_rate),
         "matched_count": matched,
         "evaluated_count": evaluated,
     }
+
+
+# 저장된 요건별 판정과 근거를 직접 비교 응답 형식으로 읽는다.
+def load_saved_results(conn, analysis_id: int) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT rr.requirement_id, r.kind, r.content, rr.verdict,
+               e.chunk_id, c.version_id, e.quote
+        FROM requirement_results rr
+        JOIN requirements r ON r.id = rr.requirement_id
+        LEFT JOIN evidences e ON e.result_id = rr.id AND e.rank_no = 1
+        LEFT JOIN chunks c ON c.id = e.chunk_id
+        WHERE rr.analysis_id = %s
+        ORDER BY rr.requirement_id
+        """,
+        (analysis_id,),
+    ).fetchall()
+
+    return [
+        {
+            "requirement_id": requirement_id,
+            "kind": kind,
+            "content": content,
+            "verdict": verdict,
+            "chunk_id": chunk_id,
+            "version_id": version_id,
+            "quote": quote,
+        }
+        for requirement_id, kind, content, verdict, chunk_id, version_id, quote in rows
+    ]
+
+
+# 추천과 직접 비교가 같은 입력(그 공고의 요건과 그 요건으로 찾은 문단)으로 공고 한 건을 판정한다.
+def analyze_posting(
+    requirements: list[tuple], chunks: list[tuple]
+) -> tuple[list[tuple], int, int, float | None]:
+    if not requirements:
+        return [], 0, 0, None
+
+    answers = judge_requirements(requirements, chunks) if chunks else []
+    judgements = (
+        index_judgements(requirements, answers)
+        if chunks
+        else {requirement_id: Judgement(requirement_no=0, verdict="NOT_FOUND")
+              for requirement_id, _, _ in requirements}
+    )
+    return evaluate_posting(requirements, judgements, chunks)
+
+
+def find_posting_chunks(
+    conn, requirements: list[tuple], version_ids: list[int]
+) -> list[tuple]:
+    if not requirements:
+        return []
+    return find_chunks(conn, [row[0] for row in requirements], version_ids)
 
 
 def recommend_postings(version_ids: list[int]) -> dict:
@@ -396,37 +462,74 @@ def recommend_postings(version_ids: list[int]) -> dict:
         user_id = check_versions(conn, version_ids)
         vector = get_user_vector(conn, version_ids)
         postings = find_postings(conn, vector, limit=5)
-        requirements = [get_requirements(conn, posting[0], posting[1]) for posting in postings]
-        all_requirements = [row for group in requirements for row in group]
-        chunks = find_chunks(conn, [row[0] for row in all_requirements], version_ids)
+
+        # 이미 같은 자료로 분석한 공고는 저장된 결과를 그대로 사용한다.
+        saved_ids = {
+            posting[0]: find_saved_analysis(conn, user_id, posting[0], posting[1], version_ids)
+            for posting in postings
+        }
+        saved_results = [
+            load_saved_summary(conn, analysis_id)
+            for analysis_id in saved_ids.values()
+            if analysis_id is not None
+        ]
+
+        # 직접 비교와 같도록 공고마다 그 공고의 요건으로만 문단을 찾는다.
+        pending = []
+        for posting in postings:
+            if saved_ids[posting[0]] is not None:
+                continue
+            requirements = get_requirements(conn, posting[0], posting[1])
+            pending.append(
+                (posting, requirements, find_posting_chunks(conn, requirements, version_ids))
+            )
+
         recommendation_id = save_recommendation(conn, user_id, len(postings))
 
-    try:
-        answers = judge_requirements(all_requirements, chunks) if all_requirements else []
-    except Exception as error:
-        logger.exception("요건 판정 실패: recommendation_id=%s", recommendation_id)
+    def judge(item: tuple) -> tuple[tuple | None, Exception | None]:
+        posting, requirements, chunks = item
+        try:
+            return analyze_posting(requirements, chunks), None
+        except Exception as error:
+            logger.exception(
+                "요건 판정 실패: recommendation_id=%s, posting_id=%s",
+                recommendation_id, posting[0],
+            )
+            return None, error
 
-        with psycopg.connect(DATABASE_URL) as conn:
-            for posting_id, posting_version, _ in postings:
+    # Gemini 요청은 DB 연결을 닫은 뒤 공고별로 동시에 실행한다.
+    if pending:
+        with ThreadPoolExecutor(max_workers=min(JUDGE_WORKERS, len(pending))) as pool:
+            outcomes = list(pool.map(judge, pending))
+    else:
+        outcomes = []
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        results = list(saved_results)
+        for (posting, _, _), (outcome, error) in zip(pending, outcomes):
+            posting_id, posting_version, _ = posting
+
+            if outcome is None:
                 save_analysis(
                     conn, user_id, recommendation_id, version_ids, posting_id,
                     posting_version, "FAILED", "RETRIEVE", error=str(error)[:500],
                 )
-            finish_recommendation(conn, recommendation_id, "FAILED")
+                continue
 
-        raise RecommendationFailed("공고를 분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.") from error
-
-    judgements = index_judgements(all_requirements, answers)
-
-    with psycopg.connect(DATABASE_URL) as conn:
-        results = []
-        for posting, posting_requirements in zip(postings, requirements):
-            result = score_posting(
-                conn, user_id, recommendation_id, version_ids, posting,
-                posting_requirements, judgements, chunks,
+            rows, matched, evaluated, match_rate = outcome
+            analysis_id = save_analysis(
+                conn, user_id, recommendation_id, version_ids, posting_id,
+                posting_version, "DONE", "DONE", matched, evaluated, match_rate,
             )
-            if result is not None:
-                results.append(result)
+            save_results(conn, analysis_id, rows)
+            results.append({
+                "analysis_id": analysis_id,
+                "posting_id": posting_id,
+                "posting_version": posting_version,
+                "match_rate": match_rate,
+                "matched_count": matched,
+                "evaluated_count": evaluated,
+            })
 
         finish_recommendation(
             conn, recommendation_id, "DONE" if results or not postings else "FAILED"
@@ -470,11 +573,20 @@ def compare_posting(
         check_posting_version(conn, posting_id, posting_version)
         check_match_versions(conn, user_id, version_ids)
 
+        saved_id = find_saved_analysis(
+            conn, user_id, posting_id, posting_version, version_ids
+        )
+        if saved_id is not None:
+            return {
+                **load_saved_summary(conn, saved_id),
+                "results": load_saved_results(conn, saved_id),
+            }
+
         requirements = get_requirements(conn, posting_id, posting_version)
         if not requirements:
             raise PostingMatchConflict("이 공고에 평가할 요건이 아직 없어요.")
 
-        chunks = find_chunks(conn, [row[0] for row in requirements], version_ids)
+        chunks = find_posting_chunks(conn, requirements, version_ids)
         if not chunks:
             raise InvalidVersions("선택한 자료에서 검색할 문단을 찾지 못했어요.")
 
@@ -487,15 +599,10 @@ def compare_posting(
 
     # Gemini 요청은 DB 조회를 마친 뒤 실행한다.
     try:
-        answers = judge_requirements(requirements, chunks)
+        rows, matched, evaluated, match_rate = analyze_posting(requirements, chunks)
     except Exception as error:
         logger.exception("직접 비교 판정 실패: posting_id=%s", posting_id)
         raise RecommendationFailed("공고를 분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.") from error
-
-    judgements = index_judgements(requirements, answers)
-    rows, matched, evaluated, match_rate = evaluate_posting(
-        requirements, judgements, chunks
-    )
 
     with psycopg.connect(DATABASE_URL) as conn:
         check_posting_version(conn, posting_id, posting_version, lock=True)
