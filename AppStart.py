@@ -9,7 +9,7 @@ from fastapi import FastAPI
 
 from embedding.controller.Controller import router as embedding_router
 from feedback.Controller import router as feedback_router
-from embedding.controller.Controller import router as embedding_router
+from chatbot.Controller import router as chatbot_router   # ← 추가
 from rag.Controller import router as rag_router
 
 # Gemini 재시도·모델 전환 로그가 콘솔에 보이도록 설정
@@ -21,7 +21,7 @@ app.include_router(embedding_router)
 # ---- 기능별 라우터 등록 ----
 app.include_router(feedback_router)  # POST /feedback  자기소개서 피드백
 app.include_router(rag_router)  # POST /rag/recommendations  공고 추천
-
+app.include_router(chatbot_router)  # POST /chat  이용 안내 챗봇   ← 추가
 
 @app.get("/health")
 def health_check() -> dict[str, str]:
