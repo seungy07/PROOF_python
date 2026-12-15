@@ -23,7 +23,7 @@ PROMPT = """첨부한 파일이 한국 사업자등록증 양식인지 보고(�
 맞으면 아래 항목을 등록증에 적힌 그대로 읽어 주세요.
 - companyName: 상호 (법인은 법인명)
 - businessRegNo: 등록번호 (123-45-67890 형식)
-- representativeName: 대표자 성명
+- representativeName: 대표자 성명 (공동대표라 "홍길동 외 1명"처럼 적혀 있으면 첫 번째 이름만, 예: 홍길동)
 - openDate: 개업연월일 (YYYY-MM-DD 형식)
 사업자등록증이 아니면 isBusinessRegistration을 false로 하세요.
 읽을 수 없거나 등록증에 없는 항목은 null로 두고, 절대 추측해서 채우지 마세요."""
@@ -57,6 +57,15 @@ def _text(value: str | None, limit: int) -> str | None:
     return value[:limit] if value else None
 
 
+# 공동대표 등록증의 "홍길동 외 1명" — 국세청 진위확인은 대표자 한 명의 이름만 받는다
+_OTHER_REPRESENTATIVES = re.compile(r"\s*외\s*\d+\s*[명인]\s*$")
+
+
+def _representative(value: str | None) -> str | None:
+    """'홍길동 외 1명' → '홍길동'. Gemini가 그대로 옮겨 적어도 여기서 한 번 더 뺀다."""
+    return _text(_OTHER_REPRESENTATIVES.sub("", (value or "").strip()), 50)
+
+
 def _reg_no(value: str | None) -> str | None:
     """숫자 10자리만 123-45-67890 모양으로. 자릿수가 다르면 잘못 읽은 것으로 보고 버린다."""
     digits = re.sub(r"\D", "", value or "")
@@ -84,7 +93,7 @@ def normalize(result: _LLMResult) -> BusinessRegistrationOcr:
     return BusinessRegistrationOcr(
         companyName=_text(result.companyName, 100),
         businessRegNo=_reg_no(result.businessRegNo),
-        representativeName=_text(result.representativeName, 50),
+        representativeName=_representative(result.representativeName),
         openDate=_open_date(result.openDate),
     )
 

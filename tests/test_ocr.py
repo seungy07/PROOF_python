@@ -30,6 +30,12 @@ def test_normalize_drops_wrong_values():
     assert normalize(_LLMResult(isBusinessRegistration=True, openDate="2020-02-30")).openDate is None
 
 
+def test_normalize_drops_other_representatives():
+    for raw in ["홍길동 외 1명", "홍길동외2인", " 홍길동 외 12 명 "]:
+        assert normalize(_LLMResult(isBusinessRegistration=True, representativeName=raw)).representativeName == "홍길동"
+    assert normalize(_LLMResult(isBusinessRegistration=True, representativeName="외길동")).representativeName == "외길동"
+
+
 def test_normalize_not_certificate_returns_nulls():
     r = normalize(_LLMResult(isBusinessRegistration=False, companyName="아무 회사", businessRegNo="2148812345"))
     assert r == BusinessRegistrationOcr()
