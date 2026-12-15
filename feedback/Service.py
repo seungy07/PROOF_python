@@ -27,7 +27,7 @@ from typing import Literal
 
 from google import genai
 from google.genai import errors, types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -237,6 +237,21 @@ class ReasonCard(BaseModel):
     note: str  # 카드 둘째 줄: '근거: …' 또는 누락 안내
 
 
+# Spring 은 reasons[{type: 소문자, title, description}] 를 읽어요. EXPRESSION 은 Spring 에 없는 값이라 supplement 로 보냅니다.
+LEGACY_TYPE = {
+    ReasonType.MISSING: "missing",
+    ReasonType.SUPPLEMENT: "supplement",
+    ReasonType.TALENT: "talent",
+    ReasonType.EXPRESSION: "supplement",
+}
+
+
+class LegacyReason(BaseModel):
+    type: str
+    title: str
+    description: str
+
+
 class Coverage(BaseModel):
     total: int
     mentioned: int  # 충족 + 보완 필요
@@ -256,6 +271,11 @@ class QuestionFeedback(BaseModel):
     char_count: int
     char_limit: int | None
     over_limit: bool
+
+    @computed_field  # Spring(CoverLetterFeedbackService.PythonResult) 호환용 — cards 를 그대로 옮긴 값
+    @property
+    def reasons(self) -> list[LegacyReason]:
+        return [LegacyReason(type=LEGACY_TYPE[c.type], title=c.title, description=c.note) for c in self.cards]
 
 
 class OverallRequirement(BaseModel):
