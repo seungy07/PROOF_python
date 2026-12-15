@@ -371,6 +371,7 @@ def find_saved_analysis(
           AND posting_id = %s
           AND posting_version = %s
           AND status = 'DONE'
+          AND evaluated_count > 0
           AND version_ids @> %s
           AND version_ids <@ %s
         ORDER BY id DESC
