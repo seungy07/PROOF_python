@@ -1,13 +1,13 @@
 import mimetypes
 import os
 import re
+import time
 from typing import Literal
 
 import numpy as np
 import psycopg
 import pymupdf
 from dotenv import load_dotenv
-from google import genai
 from google.genai import types
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pgvector.psycopg import register_vector
@@ -17,13 +17,10 @@ from embedding.service.onnx_model import OnnxEmbeddingModel
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 MODEL_ID = "onnx-community/embeddinggemma-300m-ONNX"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 MAX_TOKENS = 2048
-
-client = genai.Client(api_key=GEMINI_API_KEY)
 
 # 시작할 때 임베딩 모델을 한 번 불러온다.
 model = OnnxEmbeddingModel()
@@ -92,13 +89,17 @@ class PostingTextMissing(Exception):
     """공고를 찾을 수 없거나 분석할 본문이 없는 경우."""
 
 
+class RequirementsMissing(Exception):
+    """공고 본문에서 요건을 하나도 추출하지 못한 경우."""
+
+
 # Spring이 전달한 로컬 경로에서 원본 파일을 읽는다.
 def read_file(path: str) -> bytes:
     with open(path, "rb") as file:
         return file.read()
 
 
-def load_text(path: str) -> str:
+def load_text(path: str, timeout: float = gemini.TOTAL_TIMEOUT) -> str:
     data = read_file(path)
 
     if path.lower().endswith(".md"):
@@ -116,12 +117,12 @@ def load_text(path: str) -> str:
 
     # 공고 이미지의 텍스트는 Gemini로 추출한다.
     mime_type = mimetypes.guess_type(path)[0] or "image/png"
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
+    response = gemini.generate(
+        [
             types.Part.from_bytes(data=data, mime_type=mime_type),
             "이미지 속 텍스트를 빠짐없이 그대로 옮겨 적어 줘. 문단은 빈 줄로 구분해 줘.",
         ],
+        timeout=timeout,
     )
     return response.text or ""
 
@@ -183,10 +184,11 @@ def get_posting_vector(contents: list[str], req_vectors):
 
 
 # 공고 본문에서 필수·우대 요건과 담당 업무, 인재상을 추출한다.
-def extract_requirements(text: str) -> list[Requirement]:
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
+def extract_requirements(
+    text: str, timeout: float = gemini.TOTAL_TIMEOUT
+) -> list[Requirement]:
+    response = gemini.generate(
+        [
             "아래 채용 공고에서 요건을 한 문장씩 뽑아 줘.\n"
             "- kind: 필수 자격은 REQUIRED, 우대 사항은 PREFERRED, 담당 업무는 DUTY, 인재상은 TALENT\n"
             "- content: 요건 문장 (예: 운영 중 발생한 문제를 해결한 경험)\n"
@@ -194,10 +196,12 @@ def extract_requirements(text: str) -> list[Requirement]:
             "- source_text: 그 요건이 나온 공고 본문 문장을 그대로\n\n"
             + text
         ],
-        config=types.GenerateContentConfig(
+        types.GenerateContentConfig(
+            temperature=0,
             response_mime_type="application/json",
             response_schema=list[Requirement],
         ),
+        timeout=timeout,
     )
     return response.parsed or []
 
@@ -355,19 +359,23 @@ def ingest_posting(
             f"현재 버전은 v{current_version}이에요."
         )
 
-    text = load_text(path) if path else description
+    # 이미지 읽기와 요건 추출을 합쳐 Spring의 응답 대기 시간 안에 끝낸다.
+    deadline = time.monotonic() + gemini.TOTAL_TIMEOUT
+    text = (
+        load_text(path, timeout=gemini.TOTAL_TIMEOUT / 2) if path else description
+    )
     if not text or not text.strip():
         raise PostingTextMissing(
             f"공고 {posting_id}에서 분석할 본문을 찾을 수 없어요."
         )
 
-    requirements = extract_requirements(text)
+    requirements = extract_requirements(text, timeout=deadline - time.monotonic())
+    if not requirements:
+        # 요건 없는 공고가 정상 처리된 것처럼 저장되지 않게 실패로 알린다.
+        raise RequirementsMissing(f"공고 {posting_id}에서 요건을 찾지 못했어요.")
+
     contents = [requirement.content for requirement in requirements]
-    requirement_vectors = (
-        model.encode_query(contents, normalize_embeddings=True)
-        if requirements
-        else []
-    )
+    requirement_vectors = model.encode_query(contents, normalize_embeddings=True)
 
     # 대표 벡터는 필수·우대 요건과 담당 업무로 만든다.
     job_indexes = [
