@@ -13,7 +13,6 @@ from embedding.controller.Controller import router as embedding_router
 from feedback.Controller import router as feedback_router
 from chatbot.Controller import router as chatbot_router   
 from feedback.Service import get_settings
-from embedding.controller.Controller import router as embedding_router
 from rag.Controller import router as rag_router
 from ocr.Controller import router as ocr_router
 
