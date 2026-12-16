@@ -12,26 +12,26 @@ from google.genai import types
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pgvector.psycopg import register_vector
 from pydantic import BaseModel
-from sentence_transformers import SentenceTransformer
+from embedding.service.onnx_model import OnnxEmbeddingModel
 
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-MODEL_ID = "google/embeddinggemma-300m"
+MODEL_ID = "onnx-community/embeddinggemma-300m-ONNX"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 MAX_TOKENS = 2048
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 # 시작할 때 임베딩 모델을 한 번 불러온다.
-model = SentenceTransformer(MODEL_ID)
+model = OnnxEmbeddingModel()
 
 # 임베딩 모델과 같은 토크나이저로 청크 길이를 계산한다.
 splitter = RecursiveCharacterTextSplitter.from_huggingface_tokenizer(
     model.tokenizer,
-    chunk_size=400,
+    chunk_size=550,
     chunk_overlap=50,
     separators=["\n\n", "\n", ".", " ", ""],
     keep_separator="end",
