@@ -1,0 +1,131 @@
+"""Gemini 공통 호출 — 가짜 응답으로 재시도 · 모델 전환 · 동시 요청 수 제한을 확인한다."""
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from google.genai import errors
+
+from core import gemini
+
+MODELS = ["first", "second"]
+
+
+def api_error(code: int) -> errors.APIError:
+    return errors.APIError(code, {"error": {"message": "test", "status": "TEST"}})
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    """answer(model, 호출 순번)이 돌려주거나 던지는 값으로 답한다. 부른 모델은 calls에 쌓인다."""
+    state = SimpleNamespace(calls=[], configs=[], answer=lambda model, number: "ok")
+
+    def generate_content(model, contents, config):
+        state.calls.append(model)
+        state.configs.append(config)
+        result = state.answer(model, len(state.calls))
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    monkeypatch.setattr(gemini, "get_client", lambda: client)
+    monkeypatch.setattr(gemini, "get_models", lambda: MODELS)
+    monkeypatch.setattr(gemini.time, "sleep", lambda seconds: None)
+    return state
+
+
+def test_retries_after_503(fake):
+    fake.answer = lambda model, number: api_error(503) if number < 3 else "ok"
+    assert gemini.generate("질문") == "ok"
+    assert fake.calls == ["first"] * 3
+
+
+def test_switches_model_after_repeated_failures(fake):
+    fake.answer = lambda model, number: api_error(503) if model == "first" else "ok"
+    assert gemini.generate("질문") == "ok"
+    assert fake.calls == ["first"] * 3 + ["second"]
+
+
+def test_switches_model_immediately_when_no_response(fake):
+    fake.answer = lambda model, number: httpx.ReadTimeout("test") if model == "first" else "ok"
+    assert gemini.generate("질문") == "ok"
+    assert fake.calls == ["first", "second"]
+
+
+def test_fails_when_every_model_fails(fake):
+    fake.answer = lambda model, number: api_error(429)
+    with pytest.raises(gemini.GeminiError):
+        gemini.generate("질문")
+    assert fake.calls == ["first"] * 3 + ["second"] * 3
+
+
+def test_does_not_retry_bad_request(fake):
+    fake.answer = lambda model, number: api_error(400)
+    with pytest.raises(gemini.GeminiError):
+        gemini.generate("질문")
+    assert fake.calls == ["first"]
+
+
+def test_stops_when_time_runs_out(fake):
+    fake.answer = lambda model, number: api_error(503)
+    with pytest.raises(gemini.GeminiError):
+        gemini.generate("질문", timeout=5)
+    assert fake.calls == ["first"]
+
+
+def test_limits_each_call_time_and_keeps_config(fake):
+    config = gemini.types.GenerateContentConfig(temperature=0)
+    gemini.generate("질문", config)
+    assert fake.configs[0].temperature == 0
+    assert fake.configs[0].http_options.timeout == gemini.CALL_TIMEOUT * 1000
+    assert config.http_options is None
+
+
+def test_limits_concurrent_calls(fake):
+    lock = threading.Lock()
+    running = peak = 0
+
+    def answer(model, number):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        threading.Event().wait(0.05)
+        with lock:
+            running -= 1
+        return "ok"
+
+    fake.answer = answer
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        assert list(pool.map(gemini.generate, range(20))) == ["ok"] * 20
+    assert peak == gemini.MAX_CONCURRENT_CALLS
+
+
+def test_busy_when_no_slot_and_slots_are_returned(fake, monkeypatch):
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(gemini, "_slots", slots)
+
+    slots.acquire()
+    started = time.monotonic()
+    with pytest.raises(gemini.GeminiBusy):
+        gemini.generate("질문", timeout=gemini.MIN_CALL_TIMEOUT + 0.1)
+    assert time.monotonic() - started < 2
+    slots.release()
+
+    fake.answer = lambda model, number: api_error(400)
+    with pytest.raises(gemini.GeminiError):
+        gemini.generate("질문")
+    assert slots.acquire(blocking=False)  # 실패해도 자리를 돌려준다
+
+
+def test_models_from_env(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "a")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "b, a ,c,")
+    assert gemini.get_models() == ["a", "b", "c"]
+    monkeypatch.setenv("GEMINI_MODEL", "")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "")
+    assert gemini.get_models()[0] == gemini.DEFAULT_MODEL

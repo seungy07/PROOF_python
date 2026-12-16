@@ -1,17 +1,16 @@
 import logging
 import os
-import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
 import psycopg
 from dotenv import load_dotenv
-from google.genai import errors, types
+from google.genai import types
 from pgvector.psycopg import register_vector
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from embedding.service.Service import GEMINI_MODEL, client
+from core import gemini
 
 load_dotenv()
 
@@ -191,22 +190,15 @@ def judge_requirements(
         + "\n\n".join(f"[자료]\n{content}" for _, content in chunks)
     )
 
-    for attempt in range(1, 4):
-        try:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0,
-                    response_mime_type="application/json",
-                    response_schema=list[Judgement],
-                ),
-            )
-            return response.parsed or []
-        except errors.APIError as error:
-            if error.code not in (429, 503) or attempt == 3:
-                raise
-            time.sleep(attempt * 2)
+    response = gemini.generate(
+        prompt,
+        types.GenerateContentConfig(
+            temperature=0,
+            response_mime_type="application/json",
+            response_schema=list[Judgement],
+        ),
+    )
+    return response.parsed or []
 
 
 def find_quote(quote: str | None, chunks: list[tuple]) -> int | None:

@@ -44,7 +44,13 @@ MAX_MISSING_CARDS_PER_QUESTION = 1  # 문항당 누락 카드 수 (같은 요건
 TITLE_MAX = 40  # 카드 제목 최대 글자
 FEEDBACK_MAX = 60  # 요건별 수정 방향 최대 글자
 CARD_KEYWORD_MAX = 15  # 누락 카드 제목에 넣을 키워드 최대 글자
+MIN_WRAP_WIDTH = 40  # 가장 긴 줄이 이보다 짧으면 PDF 줄바꿈으로 보지 않음
+WRAPPED_LINE_RATIO = 0.8  # 가장 긴 줄의 이 비율 이상 찬 줄은 문장이 이어지는 줄로 봄
 SENTENCE_MATCH_RATIO = 0.85  # 인용 문장이 원문 문장과 이 이상 비슷해야 인정
+RETRY_EDITS_REQUEST = (
+    "[이번 요청] checks 는 빈 배열로 두고 edits 만 만드세요. "
+    "고르는 순서 ②~④ 에 해당하는 문장을 1~3개 찾아, 원문에 있는 사실만으로 고치세요."
+)
 ANSWER_EVIDENCE_ID = "answer"
 MISSING_CARD_NOTE = "없는 경험은 쓰지 않아요. 관련 자료가 있으면 경험 공간에 추가해 주세요."
 MISSING_FEEDBACK = "관련 경험이 있다면 경험 공간에 추가하세요"
@@ -324,7 +330,7 @@ class _LLMCheck(BaseModel):
 
 class _LLMEdit(BaseModel):
     before: str = Field(description="바꾸거나 지울 원문 문장 전체를 그대로 복사. 추가(ADD)면 빈 문자열")
-    after: str = Field(description="새 문장 한 개, 80자 이내. 삭제면 빈 문자열")
+    after: str = Field(description="새 문장 한 개, 120자 이내. 삭제면 빈 문자열")
     insert_after: str = Field(description="추가(ADD)일 때 이 원문 문장 뒤에 넣음. 그 외에는 빈 문자열")
     reason_type: ReasonType
     keyword: str = Field(description="관련 요건 키워드. 없으면 빈 문자열")
@@ -408,6 +414,11 @@ async def _call_gemini(contents: str) -> _LLMResult:
 _SENTENCE_END = re.compile(r"[.!?]+[\"'”’)]*(?=\s|$)")
 
 
+# PDF 줄바꿈은 단어 중간에서도 생깁니다. 쉼표·조사로 끝난 줄만 띄어서 이어 붙입니다.
+_LINE_SENTENCE_END = re.compile(r"[.!?][\"'”’)]*$")
+_LINE_WORD_END = re.compile(r"(?:[,을를의]|면서|하고|하며)$")
+
+
 def sentence_spans(text: str) -> list[tuple[int, int]]:
     """원문에서 문장마다 (시작, 끝) 위치. 줄바꿈도 문장 경계로 봅니다."""
     spans: list[tuple[int, int]] = []
@@ -422,10 +433,35 @@ def sentence_spans(text: str) -> list[tuple[int, int]]:
     for line in re.finditer(r"[^\n]+", text):
         cursor = line.start()
         for end in _SENTENCE_END.finditer(line.group()):
+            if line.group()[: end.end()].strip(" .").isdigit():  # '2. 협업 경험'의 번호는 문장이 아님
+                continue
             add(cursor, line.start() + end.end())
             cursor = line.start() + end.end()
         add(cursor, line.end())
     return spans
+
+
+def join_wrapped_lines(text: str) -> str:
+    """PDF 에서 뽑은 글은 한 문장이 여러 줄로 끊겨 있습니다. 줄 끝까지 찬 줄은 다음 줄과 이어 붙입니다."""
+    lines = [line.strip() for line in text.splitlines()]
+    width = max((len(line) for line in lines), default=0)
+    if width < MIN_WRAP_WIDTH:
+        return text
+
+    joined = ""
+    wrapped = False  # 앞줄이 문장 중간에서 끊겼는지
+    for line in lines:
+        if not line:
+            if not wrapped:
+                joined += "\n"
+            continue
+        joined += line
+        wrapped = len(line) >= width * WRAPPED_LINE_RATIO and not _LINE_SENTENCE_END.search(line)
+        if not wrapped:
+            joined += "\n"
+        elif _LINE_WORD_END.search(line):
+            joined += " "
+    return joined.strip()
 
 
 def split_sentences(text: str) -> list[str]:
@@ -621,14 +657,22 @@ _FACT_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+#.\-]*|\d+(?:\.\d+)?")
 def _lost_facts(before: str, after: str) -> list[str]:
     """바꾸기 전 문장에 있던 기술명·숫자 중 바꾼 뒤에 사라진 것."""
     after_norm = after.lower()
-    return [t for t in dict.fromkeys(_FACT_TOKEN.findall(before)) if len(t) >= 2 and t.lower() not in after_norm]
+    return [t for t in dict.fromkeys(_FACT_TOKEN.findall(before)) if (t[0].isdigit() or len(t) >= 2) and t.lower() not in after_norm]
+
+
+def _invented_facts(after: str, facts: str) -> list[str]:
+    """추천 문장에 있는 기술명·숫자 중 지원자 원문과 경험 기록에 없는 것."""
+    known = {t.strip(".-").lower() for t in _FACT_TOKEN.findall(facts)}
+    tokens = dict.fromkeys(t.strip(".-") for t in _FACT_TOKEN.findall(after))
+    return [t for t in tokens if (t[0].isdigit() or len(t) >= 2) and t.lower() not in known]
 
 
 def build_suggestions(
     edits: list[_LLMEdit], sentences: list[str], experiences: list[Experience]
 ) -> tuple[list[Suggestion], dict[int, Suggestion], dict[int, list[Suggestion]]]:
-    """첨삭을 원문 문장에 맞춰 검증합니다. 원문에 없는 문장, 사실을 지우는 다듬기는 버립니다."""
+    """첨삭을 원문 문장에 맞춰 검증합니다. 원문에 없는 문장, 사실을 지우거나 지어낸 첨삭은 버립니다."""
     sources = {e.id: e.source for e in experiences}
+    facts = "\n".join([*sentences, *(e.content for e in experiences)])
     suggestions: list[Suggestion] = []
     replace_at: dict[int, Suggestion] = {}  # 문장 번호 → 바꾸기/삭제
     insert_after: dict[int, list[Suggestion]] = {}  # 문장 번호 → 그 뒤에 추가
@@ -647,6 +691,10 @@ def build_suggestions(
             evidence_id = None
 
         after = e.after.strip() or None
+        invented = _invented_facts(after or "", facts)
+        if invented:
+            logger.warning("원문에 없는 기술명·수치를 넣은 첨삭 무시: %s", invented)
+            continue
         common = dict(
             reason_type=e.reason_type,
             title=_clip(e.title, TITLE_MAX),
@@ -659,13 +707,15 @@ def build_suggestions(
             if idx is None or idx in replace_at:
                 logger.warning("원문에 없는 문장 첨삭 무시: %s", e.before[:40])
                 continue
+            if _norm(after or "") == _norm(sentences[idx]):  # 띄어쓰기만 바꾼 첨삭
+                continue
             lost = _lost_facts(sentences[idx], after or "")
             if lost:  # 다듬다가 기술명·수치를 지우면 버림 (삭제도 마찬가지)
                 logger.warning("기술명·수치를 지우는 첨삭 무시 %s: %s", lost, sentences[idx][:40])
                 continue
-            s = Suggestion(
-                change_type="REPLACE" if after else "DELETE", before_text=sentences[idx], after_text=after, **common
-            )
+            # 글자가 같으면 줄을 이으며 어긋난 띄어쓰기를 바로잡은 Gemini 쪽 문장을 보여 줍니다.
+            before = e.before.strip() if _norm(e.before) == _norm(sentences[idx]) else sentences[idx]
+            s = Suggestion(change_type="REPLACE" if after else "DELETE", before_text=before, after_text=after, **common)
             replace_at[idx] = s
         elif after:
             idx = find_sentence(e.insert_after, sentences) if e.insert_after.strip() else None
@@ -818,13 +868,27 @@ def assign_missing_cards(questions: list[QuestionFeedback], overall: OverallResu
 # ---------------------------------------------------------------------------
 # 진입점
 # ---------------------------------------------------------------------------
+async def _retry_edits(prompt: str) -> list[_LLMEdit]:
+    """첨삭만 다시 요청합니다. 실패해도 이미 받은 요건 판정은 보여 줄 수 있게 빈 목록을 돌려줍니다."""
+    try:
+        return (await _call_gemini(f"{prompt}\n\n{RETRY_EDITS_REQUEST}")).edits
+    except FeedbackServiceError as e:
+        logger.warning("첨삭 재요청 실패: %s", e)
+        return []
+
+
 async def review_question(q: QuestionInput, posting: JobPosting, experiences: list[Experience]) -> QuestionFeedback:
     """문항 1개를 판정·첨삭합니다."""
+    q = q.model_copy(update={"answer": join_wrapped_lines(q.answer)})
     sentences = split_sentences(q.answer)
-    llm = await _call_gemini(build_user_prompt(q, posting, experiences))
+    prompt = build_user_prompt(q, posting, experiences)
+    llm = await _call_gemini(prompt)
 
     results = build_requirement_results(posting, llm.checks, q.answer, sentences)
     suggestions, replace_at, insert_after = build_suggestions(llm.edits, sentences, experiences)
+    if not suggestions:
+        # 요건 판정에 치우쳐 첨삭을 빠뜨릴 때가 있어, 첨삭만 한 번 더 요청합니다.
+        suggestions, replace_at, insert_after = build_suggestions(await _retry_edits(prompt), sentences, experiences)
     revised, segments = apply_suggestions(q.answer, replace_at, insert_after)
 
     return QuestionFeedback(

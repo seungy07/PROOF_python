@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from core.gemini import GeminiError
 from embedding.service import Service
 
 router = APIRouter(prefix="/embedding", tags=["embedding"])
@@ -42,6 +43,8 @@ def ingest_posting(req: PostingRequest) -> dict:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except Service.PostingTextMissing as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    except (GeminiError, Service.RequirementsMissing) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
 
 
 # 사용자가 선택한 자료 버전 안에서 유사 문단을 찾는다.
