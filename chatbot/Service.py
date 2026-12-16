@@ -6,32 +6,22 @@ DB 조회·도구 호출 없이 안내만 합니다.
 
 from __future__ import annotations
 
-import asyncio
-import logging
 import re
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from google.genai import errors, types
+from google.genai import types
 from pydantic import BaseModel, Field
 
-# Gemini 클라이언트·모델 목록·재시도 설정은 첨삭과 같은 것을 씁니다 (.env 공유)
-from feedback.Service import (
-    MAX_ATTEMPTS_PER_MODEL,
-    RETRYABLE_CODES,
-    FeedbackServiceError,
-    get_client,
-    get_model_candidates,
-)
-
-logger = logging.getLogger(__name__)
+from core import gemini
 
 BASE_DIR = Path(__file__).resolve().parent
 GUIDE_PATH = BASE_DIR / "guide.md"
 PROMPT_PATH = BASE_DIR / "prompts" / "system.txt"
 
+CHAT_TIMEOUT = 50  # 전체 제한 시간(초). Spring 의 챗봇 응답 대기 60초보다 짧아야 함
 MAX_HISTORY = 10  # 프론트가 더 보내도 최근 10개만 씀
 MAX_SUGGESTIONS = 3
 MAX_MENUS = 2
@@ -161,49 +151,19 @@ def build_contents(req: ChatRequest) -> list[types.Content]:
 
 
 # ---------------------------------------------------------------------------
-# Gemini 호출 (재시도 + 모델 전환 — 첨삭과 같은 방식)
+# Gemini 호출 (재시도 · 모델 전환 · 동시 요청 제한은 core/gemini.py)
 # ---------------------------------------------------------------------------
 async def _call_gemini(system_prompt: str, contents: list[types.Content]) -> _LLMChat:
     try:
-        client = get_client()
-    except FeedbackServiceError as e:
+        return await gemini.generate_parsed(
+            contents,
+            schema=_LLMChat,
+            temperature=0.3,
+            system_instruction=system_prompt,
+            timeout=CHAT_TIMEOUT,
+        )
+    except gemini.GeminiError as e:
         raise ChatServiceError(str(e)) from e
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
-        temperature=0.3,
-        response_mime_type="application/json",
-        response_schema=_LLMChat,
-    )
-
-    response = None
-    last_error: errors.APIError | None = None
-    for model in get_model_candidates():
-        for attempt in range(1, MAX_ATTEMPTS_PER_MODEL + 1):
-            try:
-                response = await client.aio.models.generate_content(model=model, contents=contents, config=config)
-                break
-            except errors.APIError as e:
-                last_error = e
-                if e.code not in RETRYABLE_CODES:
-                    raise ChatServiceError(f"Gemini API 호출 실패 ({e.code}, {model}): {e.message}") from e
-                logger.warning("Gemini %s 일시 오류 %s (%d/%d)", model, e.code, attempt, MAX_ATTEMPTS_PER_MODEL)
-                if attempt < MAX_ATTEMPTS_PER_MODEL:
-                    await asyncio.sleep(2**attempt)
-        if response is not None:
-            break
-        logger.warning("Gemini %s 계속 실패 → 다음 모델로 전환", model)
-
-    if response is None:
-        code = last_error.code if last_error else "?"
-        raise ChatServiceError(f"모든 Gemini 모델이 응답하지 않습니다 ({code}).") from last_error
-    if isinstance(response.parsed, _LLMChat):
-        return response.parsed
-    if not response.text:
-        raise ChatServiceError("Gemini 응답이 비어 있습니다. (안전 필터 차단 가능성)")
-    try:
-        return _LLMChat.model_validate_json(response.text)
-    except ValueError as e:
-        raise ChatServiceError("Gemini 응답 형식이 올바르지 않습니다.") from e
 
 
 # ---------------------------------------------------------------------------

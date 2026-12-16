@@ -20,23 +20,20 @@ import asyncio
 import difflib
 import logging
 import re
+import time
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from google import genai
-from google.genai import errors, types
 from pydantic import BaseModel, Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from core import gemini
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "feedback.txt"
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODELS = "gemini-3.1-flash-lite,gemini-3.5-flash"
-RETRYABLE_CODES = {429, 500, 503, 504}
-MAX_ATTEMPTS_PER_MODEL = 3
 MAX_CONCURRENT_QUESTIONS = 3
 
 MAX_EDITS = 4  # 문항당 첨삭 문장 수
@@ -113,9 +110,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", env_file_encoding="utf-8", extra="ignore")
 
     internal_api_key: str = ""
-    gemini_api_key: str = ""
-    gemini_model: str = ""
-    gemini_fallback_models: str = ""  # 쉼표로 구분, 비우면 DEFAULT_FALLBACK_MODELS
 
 
 @lru_cache
@@ -344,67 +338,24 @@ class _LLMResult(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Gemini 호출 (재시도 + 모델 전환)
+# Gemini 호출 (재시도 · 모델 전환 · 동시 요청 제한은 core/gemini.py)
 # ---------------------------------------------------------------------------
-@lru_cache
-def get_client() -> genai.Client:
-    api_key = get_settings().gemini_api_key
-    if not api_key:
-        raise FeedbackServiceError("GEMINI_API_KEY 가 비어 있습니다. 프로젝트 루트의 .env 를 확인하세요.")
-    return genai.Client(api_key=api_key)
-
-
-def get_model_candidates() -> list[str]:
-    settings = get_settings()
-    fallback = settings.gemini_fallback_models or DEFAULT_FALLBACK_MODELS
-    names = [settings.gemini_model or DEFAULT_MODEL, *(m.strip() for m in fallback.split(","))]
-    return list(dict.fromkeys(n for n in names if n))
-
-
 @lru_cache
 def load_system_prompt() -> str:
     return PROMPT_PATH.read_text(encoding="utf-8")
 
 
-async def _call_gemini(contents: str) -> _LLMResult:
-    client = get_client()
-    config = types.GenerateContentConfig(
-        system_instruction=load_system_prompt(),
-        temperature=0.2,
-        response_mime_type="application/json",
-        response_schema=_LLMResult,
-    )
-
-    response = None
-    last_error: errors.APIError | None = None
-    for model in get_model_candidates():
-        for attempt in range(1, MAX_ATTEMPTS_PER_MODEL + 1):
-            try:
-                response = await client.aio.models.generate_content(model=model, contents=contents, config=config)
-                break
-            except errors.APIError as e:
-                last_error = e
-                if e.code not in RETRYABLE_CODES:
-                    raise FeedbackServiceError(f"Gemini API 호출 실패 ({e.code}, {model}): {e.message}") from e
-                logger.warning("Gemini %s 일시 오류 %s (%d/%d)", model, e.code, attempt, MAX_ATTEMPTS_PER_MODEL)
-                if attempt < MAX_ATTEMPTS_PER_MODEL:
-                    await asyncio.sleep(2**attempt)
-        if response is not None:
-            break
-        logger.warning("Gemini %s 계속 실패 → 다음 모델로 전환", model)
-
-    if response is None:
-        code = last_error.code if last_error else "?"
-        raise FeedbackServiceError(f"모든 Gemini 모델이 응답하지 않습니다 ({code}). 잠시 후 다시 시도하세요.") from last_error
-
-    if isinstance(response.parsed, _LLMResult):
-        return response.parsed
-    if not response.text:
-        raise FeedbackServiceError("Gemini 응답이 비어 있습니다. (안전 필터 차단 가능성)")
+async def _call_gemini(contents: str, timeout: float = gemini.TOTAL_TIMEOUT) -> _LLMResult:
     try:
-        return _LLMResult.model_validate_json(response.text)
-    except ValueError as e:
-        raise FeedbackServiceError(f"Gemini 응답을 해석하지 못했습니다: {response.text[:200]}") from e
+        return await gemini.generate_parsed(
+            contents,
+            schema=_LLMResult,
+            temperature=0.2,
+            system_instruction=load_system_prompt(),
+            timeout=timeout,
+        )
+    except gemini.GeminiError as e:
+        raise FeedbackServiceError(str(e)) from e
 
 
 # ---------------------------------------------------------------------------
@@ -868,10 +819,12 @@ def assign_missing_cards(questions: list[QuestionFeedback], overall: OverallResu
 # ---------------------------------------------------------------------------
 # 진입점
 # ---------------------------------------------------------------------------
-async def _retry_edits(prompt: str) -> list[_LLMEdit]:
+async def _retry_edits(prompt: str, timeout: float) -> list[_LLMEdit]:
     """첨삭만 다시 요청합니다. 실패해도 이미 받은 요건 판정은 보여 줄 수 있게 빈 목록을 돌려줍니다."""
+    if timeout < gemini.MIN_CALL_TIMEOUT:
+        return []
     try:
-        return (await _call_gemini(f"{prompt}\n\n{RETRY_EDITS_REQUEST}")).edits
+        return (await _call_gemini(f"{prompt}\n\n{RETRY_EDITS_REQUEST}", timeout)).edits
     except FeedbackServiceError as e:
         logger.warning("첨삭 재요청 실패: %s", e)
         return []
@@ -882,13 +835,16 @@ async def review_question(q: QuestionInput, posting: JobPosting, experiences: li
     q = q.model_copy(update={"answer": join_wrapped_lines(q.answer)})
     sentences = split_sentences(q.answer)
     prompt = build_user_prompt(q, posting, experiences)
+    # 다시 요청하는 시간까지 합쳐 Spring 의 응답 대기 시간 안에 끝냅니다.
+    deadline = time.monotonic() + gemini.TOTAL_TIMEOUT
     llm = await _call_gemini(prompt)
 
     results = build_requirement_results(posting, llm.checks, q.answer, sentences)
     suggestions, replace_at, insert_after = build_suggestions(llm.edits, sentences, experiences)
     if not suggestions:
         # 요건 판정에 치우쳐 첨삭을 빠뜨릴 때가 있어, 첨삭만 한 번 더 요청합니다.
-        suggestions, replace_at, insert_after = build_suggestions(await _retry_edits(prompt), sentences, experiences)
+        edits = await _retry_edits(prompt, deadline - time.monotonic())
+        suggestions, replace_at, insert_after = build_suggestions(edits, sentences, experiences)
     revised, segments = apply_suggestions(q.answer, replace_at, insert_after)
 
     return QuestionFeedback(

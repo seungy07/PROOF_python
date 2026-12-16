@@ -12,6 +12,8 @@ from google.genai import types
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pgvector.psycopg import register_vector
 from pydantic import BaseModel
+
+from core import gemini
 from embedding.service.onnx_model import OnnxEmbeddingModel
 
 load_dotenv()

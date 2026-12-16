@@ -3,20 +3,19 @@
 읽은 값은 화면에 채워 보여 주기만 한다. 사용자가 확인 · 수정한 뒤 국세청 진위확인을 따로 거친다.
 """
 
-import logging
 import re
 from datetime import date
 
-from google.genai import errors, types
+from google.genai import types
 from pydantic import BaseModel
 
-from feedback.Service import RETRYABLE_CODES, get_client, get_model_candidates
-
-logger = logging.getLogger(__name__)
+from core import gemini
 
 # 받는 파일 형식 · 크기 (Spring 가입 화면과 같은 기준)
 ALLOWED_MIME_TYPES = {"application/pdf", "image/jpeg", "image/png"}
 MAX_BYTES = 10 * 1024 * 1024
+
+OCR_TIMEOUT = 25  # 전체 제한 시간(초). Spring의 등록증 응답 대기 30초보다 짧아야 한다
 
 # 진짜인지는 국세청 진위확인이 따로 하므로, 여기서는 사업자등록증 양식인지만 본다 (견본 · 사본도 읽음)
 PROMPT = """첨부한 파일이 한국 사업자등록증 양식인지 보고(견본 · 사본 표시가 있어도 양식이 맞으면 사업자등록증으로 봅니다),
@@ -103,33 +102,9 @@ async def read_business_registration(data: bytes, mime_type: str) -> BusinessReg
 
     가입 화면에서 사용자가 기다리고 있으므로 모델마다 한 번만 시도하고, 일시 오류면 다음 모델로 넘어간다.
     """
-    client = get_client()
-    config = types.GenerateContentConfig(
-        temperature=0,
-        response_mime_type="application/json",
-        response_schema=_LLMResult,
-    )
     contents = [types.Part.from_bytes(data=data, mime_type=mime_type), PROMPT]
-
-    last_error: errors.APIError | None = None
-    for model in get_model_candidates():
-        try:
-            response = await client.aio.models.generate_content(model=model, contents=contents, config=config)
-        except errors.APIError as e:
-            last_error = e
-            if e.code not in RETRYABLE_CODES:
-                raise OcrServiceError(f"Gemini API 호출 실패 ({e.code}, {model}): {e.message}") from e
-            logger.warning("Gemini %s 일시 오류 %s → 다음 모델로 전환", model, e.code)
-            continue
-
-        if isinstance(response.parsed, _LLMResult):
-            return normalize(response.parsed)
-        if not response.text:
-            raise OcrServiceError("Gemini 응답이 비어 있습니다. (안전 필터 차단 가능성)")
-        try:
-            return normalize(_LLMResult.model_validate_json(response.text))
-        except ValueError as e:
-            raise OcrServiceError(f"Gemini 응답을 해석하지 못했습니다: {response.text[:200]}") from e
-
-    code = last_error.code if last_error else "?"
-    raise OcrServiceError(f"모든 Gemini 모델이 응답하지 않습니다 ({code}).") from last_error
+    try:
+        result = await gemini.generate_parsed(contents, schema=_LLMResult, attempts=1, timeout=OCR_TIMEOUT)
+    except gemini.GeminiError as e:
+        raise OcrServiceError(str(e)) from e
+    return normalize(result)

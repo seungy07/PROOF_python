@@ -81,7 +81,7 @@ def review(monkeypatch, *answers):
     """Gemini 답을 순서대로 돌려주고, 결과와 호출 횟수를 반환한다."""
     calls = []
 
-    async def fake_call(contents):
+    async def fake_call(contents, timeout=None):
         answer = answers[len(calls)]
         calls.append(contents)
         if isinstance(answer, Exception):

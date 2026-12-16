@@ -5,7 +5,6 @@ import logging
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
 from feedback.Controller import verify_internal_key
-from feedback.Service import FeedbackServiceError
 from ocr.Service import (
     ALLOWED_MIME_TYPES,
     MAX_BYTES,
@@ -45,6 +44,6 @@ async def business_registration(
 
     try:
         return await read_business_registration(data, mime_type)
-    except (OcrServiceError, FeedbackServiceError) as e:  # FeedbackServiceError: GEMINI_API_KEY 없음
+    except OcrServiceError as e:
         logger.error("사업자등록증 OCR 실패: %s", e)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "사업자등록증을 읽지 못했습니다.") from e

@@ -1,5 +1,6 @@
 """Gemini 공통 호출 — 가짜 응답으로 재시도 · 모델 전환 · 동시 요청 수 제한을 확인한다."""
 
+import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from google.genai import errors
+from pydantic import BaseModel
 
 from core import gemini
 
@@ -129,3 +131,40 @@ def test_models_from_env(monkeypatch):
     monkeypatch.setenv("GEMINI_MODEL", "")
     monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "")
     assert gemini.get_models()[0] == gemini.DEFAULT_MODEL
+
+
+class Answer(BaseModel):
+    value: int
+
+
+def parse(fake, text, parsed=None, **options):
+    fake.answer = lambda model, number: SimpleNamespace(text=text, parsed=parsed)
+    return asyncio.run(gemini.generate_parsed("질문", schema=Answer, **options))
+
+
+def test_generate_parsed_returns_schema(fake):
+    assert parse(fake, "", Answer(value=1)).value == 1
+    assert parse(fake, '{"value": 2}', temperature=0.2, system_instruction="지시").value == 2
+    assert (fake.configs[-1].temperature, fake.configs[-1].system_instruction) == (0.2, "지시")
+
+
+@pytest.mark.parametrize("text", ["", "형식이 다른 답"])
+def test_generate_parsed_rejects_empty_or_wrong_format(fake, text):
+    with pytest.raises(gemini.GeminiError):
+        parse(fake, text)
+
+
+def test_generate_parsed_does_not_block_other_requests(fake):
+    def answer(model, number):
+        threading.Event().wait(0.3)
+        return SimpleNamespace(text="", parsed=Answer(value=1))
+
+    async def run():
+        call = asyncio.create_task(gemini.generate_parsed("질문", schema=Answer))
+        await asyncio.sleep(0.05)
+        waiting = not call.done()  # 답을 기다리는 동안에도 다른 작업이 실행된다
+        await call
+        return waiting
+
+    fake.answer = answer
+    assert asyncio.run(run())

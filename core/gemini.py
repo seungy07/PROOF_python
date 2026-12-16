@@ -1,25 +1,30 @@
 """Gemini 공통 호출 — 동시 요청 수 제한 · 재시도 · 모델 전환.
 
-일반 함수에서는 generate(...)를 바로 부르고, async 함수에서는
-`await asyncio.to_thread(generate, ...)`로 부른다.
+일반 함수에서는 generate(...)를, async 함수에서 정해진 형식(JSON)의 답을 받을 때는
+`await generate_parsed(..., schema=모델)`을 부른다.
 """
 
+import asyncio
 import logging
 import os
 import random
 import threading
 import time
 from functools import lru_cache
+from typing import TypeVar
 
 import httpx
 import httpx2
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
+from pydantic import BaseModel
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+Parsed = TypeVar("Parsed", bound=BaseModel)
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODELS = "gemini-3.1-flash-lite,gemini-3.5-flash"
@@ -100,6 +105,34 @@ def generate(
             break
 
     raise GeminiError("Gemini가 응답하지 않아요. 잠시 뒤 다시 시도해 주세요.") from last_error
+
+
+async def generate_parsed(
+    contents,
+    *,
+    schema: type[Parsed],
+    temperature: float = 0,
+    system_instruction: str | None = None,
+    attempts: int = ATTEMPTS_PER_MODEL,
+    timeout: float = TOTAL_TIMEOUT,
+) -> Parsed:
+    """답을 schema 형식으로 돌려준다. 기다리는 동안 다른 요청을 막지 않게 별도 스레드에서 부른다."""
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        temperature=temperature,
+        response_mime_type="application/json",
+        response_schema=schema,
+    )
+    response = await asyncio.to_thread(generate, contents, config, attempts=attempts, timeout=timeout)
+
+    if isinstance(response.parsed, schema):
+        return response.parsed
+    if not response.text:
+        raise GeminiError("Gemini 응답이 비어 있어요. (안전 필터 차단 가능성)")
+    try:
+        return schema.model_validate_json(response.text)
+    except ValueError as error:
+        raise GeminiError("Gemini 응답 형식이 올바르지 않아요.") from error
 
 
 # 요청을 보내는 동안만 자리를 차지한다. 재시도를 기다리는 동안에는 다른 요청이 쓸 수 있다.
