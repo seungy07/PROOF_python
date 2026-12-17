@@ -41,11 +41,12 @@ Google 원본(`google/embeddinggemma-300m`)을 8비트로 양자화한 커뮤니
 
 ### 설치 (PC마다 최초 1회)
 
-`pip install -r requirements.txt`까지 마친 뒤, 가상환경을 켠 상태에서 프로젝트 폴더에서 실행합니다 (약 310MB).
+`pip install -r requirements.txt`까지 마친 뒤, 가상환경을 켠 상태에서 프로젝트 폴더(`AppStart.py`가 있는 폴더)에서 실행합니다 (약 310MB).
+받은 뒤 `models/embeddinggemma-300m-onnx/onnx/` 안에 `model_quantized.onnx`와 `model_quantized.onnx_data`(약 295MB)가 있어야 합니다.
 버전이 바뀌면 저장된 벡터와 어긋나므로 `--revision`으로 고정한 파일을 받습니다.
 
 ```powershell
-hf download onnx-community/embeddinggemma-300m-ONNX --revision 5090578d9565bb06545b4552f76e6bc2c93e4a66 --include "onnx/model_quantized.onnx*" "tokenizer*" "special_tokens_map.json" "added_tokens.json" "config.json" --local-dir models/embeddinggemma-300m-onnx
+hf download onnx-community/embeddinggemma-300m-ONNX onnx/model_quantized.onnx onnx/model_quantized.onnx_data tokenizer.json tokenizer.model tokenizer_config.json special_tokens_map.json added_tokens.json config.json --revision 5090578d9565bb06545b4552f76e6bc2c93e4a66 --local-dir models/embeddinggemma-300m-onnx
 ```
 
 모델은 `models/embeddinggemma-300m-onnx`에 저장됩니다. 이 폴더는 `.gitignore`에 들어 있어 커밋되지 않습니다.
