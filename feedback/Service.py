@@ -367,7 +367,8 @@ _SENTENCE_END = re.compile(r"[.!?]+[\"'”’)]*(?=\s|$)")
 
 # PDF 줄바꿈은 단어 중간에서도 생깁니다. 쉼표·조사로 끝난 줄만 띄어서 이어 붙입니다.
 _LINE_SENTENCE_END = re.compile(r"[.!?][\"'”’)]*$")
-_LINE_WORD_END = re.compile(r"(?:[,을를의]|면서|하고|하며)$")
+# 이 글자로 끝난 줄은 낱말이 끝난 것으로 보고 다음 줄과 띄어 씁니다 (조사·연결 어미)
+_LINE_WORD_END = re.compile(r"(?:[,을를의은는이가에도와과로고며서해면게든데]|면서|하고|하며|에서|으로)$")
 
 
 def sentence_spans(text: str) -> list[tuple[int, int]]:
