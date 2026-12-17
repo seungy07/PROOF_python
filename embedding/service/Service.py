@@ -72,9 +72,83 @@ OTHER_HEADINGS = {
     "포트폴리오",
 }
 
+# 문항이 아니라 자소서 전체를 가리키는 제목이다.
+DOCUMENT_TITLES = {"자기소개서", "자기소개"}
+
 HEADING_PREFIX = re.compile(r"^\s*(?:[•·▪●■▶◆]\s*|\d{1,2}[.)]\s*)")
 HEADING_SEPARATOR = re.compile(r"[:：]", maxsplit=0) if False else re.compile(r"[:：]")
 
+# 줄 끝이 문장부호(뒤에 따옴표·괄호 허용)면 문장이 끝난 것으로 본다.
+SENTENCE_END = re.compile(r"[.!?…。][\"'”’)\]]*$")
+LIST_START = re.compile(r"^(?:[-•·▪●■▶◆]|\d{1,2}[.)])\s*")
+HANGUL_WRAP = re.compile(r"[가-힣]$")
+HANGUL_START = re.compile(r"^[가-힣]")
+# 줄 끝이 조사·어미로 끝나면 원래 띄어쓰기 자리로 보고 공백을 넣는다.
+WORD_END = re.compile(r"[은는을를에의서한]$")
+# 서명·날짜 줄을 만나면 자기소개 구간을 닫는다.
+INTRO_END = re.compile(
+    r"^(?:위의?\s*(?:모든\s*)?기재\s*사항|작성자\s*[:：]|\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일$)"
+)
+# 같은 문단 안 줄 간격(pt). 샘플 PDF는 4.0, 문단·제목 사이는 6.9 이상이다.
+SAME_PARAGRAPH_GAP = 5.0
+# 제목 줄은 짧으므로, 이 길이 이상인 줄만 다음 페이지로 이어지는 본문으로 본다.
+PAGE_CONTINUE_MIN = 30
+
+
+# 줄마다 블록이 나뉜 PDF에서 위아래로 붙고 시작 위치가 같은 블록은 한 문단으로 잇는다.
+def merge_page_blocks(page) -> str:
+    parts: list[str] = []
+    prev = None
+
+    for block in page.get_text("blocks"):
+        text = block[4].strip()
+        if block[6] != 0 or not text:
+            continue
+
+        if (
+            prev is not None
+            and block[1] - prev[3] <= SAME_PARAGRAPH_GAP
+            and abs(block[0] - prev[0]) < 2
+        ):
+            parts[-1] += "\n" + text
+        else:
+            parts.append(text)
+        prev = block
+
+    return "\n\n".join(parts)
+
+
+# PDF 줄바꿈으로 끊긴 문장은 이어 붙이고, 문장 끝·목록·빈 줄에서만 줄을 나눈다.
+def join_wrapped_lines(lines: list[str]) -> str:
+    blocks: list[str] = []
+    current = ""
+
+    for raw in lines:
+        line = " ".join(raw.split())
+        if not line:
+            if current:
+                blocks.append(current)
+                current = ""
+            continue
+
+        if not current:
+            current = line
+        elif SENTENCE_END.search(current) or LIST_START.match(line):
+            current += "\n" + line
+        # 한글 글자 단위 줄바꿈으로 끊긴 단어는 공백 없이 잇는다.
+        elif (
+            HANGUL_WRAP.search(current)
+            and HANGUL_START.match(line)
+            and not WORD_END.search(current)
+        ):
+            current += line
+        else:
+            current += " " + line
+
+    if current:
+        blocks.append(current)
+
+    return "\n\n".join(blocks)
 
 class Requirement(BaseModel):
     kind: Literal["REQUIRED", "PREFERRED", "DUTY", "TALENT"]
@@ -129,6 +203,25 @@ def load_text(path: str, timeout: float = gemini.TOTAL_TIMEOUT) -> str:
     return response.text or ""
 
 
+# 자소서 추출에만 쓰도록 PDF 블록을 문단 단위로 다시 묶어 읽는다. 청크용 load_text는 그대로 둔다.
+def load_pdf_paragraphs(path: str) -> str:
+    text = ""
+    with pymupdf.open(stream=read_file(path), filetype="pdf") as document:
+        for page in document:
+            page_text = merge_page_blocks(page)
+            if not page_text:
+                continue
+
+            # 앞 페이지가 긴 줄에서 문장이 끝나지 않았으면 다음 페이지로 이어지는 문단이다.
+            last_line = text.rsplit("\n", 1)[-1]
+            if len(last_line) >= PAGE_CONTINUE_MIN and not SENTENCE_END.search(last_line):
+                text += "\n" + page_text
+            else:
+                text += ("\n\n" if text else "") + page_text
+
+    return text
+
+
 # 제목이 확인된 자기소개 문단을 원문 순서대로 모은다.
 def extract_cover_letter_text(text: str) -> str | None:
     sections: list[str] = []
@@ -136,28 +229,43 @@ def extract_cover_letter_text(text: str) -> str | None:
     in_intro = False
 
     for line in text.splitlines():
+        if in_intro and INTRO_END.match(line.strip()):
+            section = join_wrapped_lines(paragraphs)
+            if section:
+                sections.append(section)
+
+            paragraphs = []
+            in_intro = False
+            continue
+
         heading_candidate = HEADING_PREFIX.sub("", line, count=1)
         parts = HEADING_SEPARATOR.split(heading_candidate, maxsplit=1)
         heading = "".join(parts[0].split()).strip("[]【】")
 
         if heading in INTRO_HEADINGS or heading in OTHER_HEADINGS:
-            section = "\n".join(paragraphs).strip()
+            section = join_wrapped_lines(paragraphs)
             if section:
                 sections.append(section)
 
             paragraphs = []
             in_intro = heading in INTRO_HEADINGS
 
+            # `1. 지원 동기` 같은 문항 제목은 첨삭 맥락이라 남긴다. 문서 제목(자기소개서)만 뺀다.
+            keep_title = heading not in DOCUMENT_TITLES or bool(HEADING_PREFIX.match(line))
+
             # `지원동기: 본문`처럼 제목과 본문이 같은 줄에 있는 경우다.
             if in_intro and len(parts) == 2 and parts[1].strip():
-                paragraphs.append(parts[1].strip())
+                paragraphs.append(line.strip() if keep_title else parts[1].strip())
+            elif in_intro and keep_title:
+                # 제목 다음에 빈 줄을 넣어 본문과 이어 붙지 않게 한다.
+                paragraphs.extend([line.strip(), ""])
 
             continue
 
         if in_intro:
             paragraphs.append(line)
 
-    last_section = "\n".join(paragraphs).strip()
+    last_section = join_wrapped_lines(paragraphs)
     if last_section:
         sections.append(last_section)
 
@@ -340,7 +448,9 @@ def ingest_doc(path: str, version_id: int) -> dict:
     vectors = get_embedding(chunks)
     extension = os.path.splitext(path)[1].lower()
     source_path = "README.md" if extension == ".md" else None
-    cover_letter_text = extract_cover_letter_text(text) if extension == ".pdf" else None
+    cover_letter_text = (
+        extract_cover_letter_text(load_pdf_paragraphs(path)) if extension == ".pdf" else None
+    )
 
     save_chunks(version_id, chunks, vectors, source_path, cover_letter_text)
 
