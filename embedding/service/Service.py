@@ -347,7 +347,7 @@ def ingest_doc(path: str, version_id: int) -> dict:
     return {"저장건수": len(chunks)}
 
 
-# 첨부 공고는 파일에서 읽고, 직접 입력한 공고는 DB 본문을 분석한다.
+# 사용자가 확인해 저장한 DB 본문을 분석하고, 본문이 비어 있을 때만 첨부 파일에서 읽는다.
 def ingest_posting(
     path: str | None,
     posting_id: int,
@@ -363,9 +363,10 @@ def ingest_posting(
 
     # 이미지 읽기와 요건 추출을 합쳐 Spring의 응답 대기 시간 안에 끝낸다.
     deadline = time.monotonic() + gemini.TOTAL_TIMEOUT
-    text = (
-        load_text(path, timeout=gemini.TOTAL_TIMEOUT / 2) if path else description
-    )
+    if description and description.strip():
+        text = description
+    else:
+        text = load_text(path, timeout=gemini.TOTAL_TIMEOUT / 2) if path else None
     if not text or not text.strip():
         raise PostingTextMissing(
             f"공고 {posting_id}에서 분석할 본문을 찾을 수 없어요."

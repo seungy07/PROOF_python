@@ -41,7 +41,7 @@ app.include_router(embedding_router)
 # ---- 기능별 라우터 등록 ----
 app.include_router(feedback_router)  # POST /feedback  자기소개서 피드백
 app.include_router(rag_router)  # POST /rag/recommendations  공고 추천
-app.include_router(ocr_router)  # POST /ocr/business-registration  사업자등록증 읽기
+app.include_router(ocr_router)  # POST /ocr/business-registration · /ocr/posting  사업자등록증 · 공고 파일 읽기
 
 app.include_router(chatbot_router)  # POST /chat  이용 안내 챗봇   ← 추가
 

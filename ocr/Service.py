@@ -1,10 +1,11 @@
-"""사업자등록증 OCR — Gemini가 등록증 파일(PDF · 이미지)을 읽어 기업 가입 칸에 채울 값을 돌려준다.
+"""사업자등록증 · 채용공고 OCR — Gemini가 파일(PDF · 이미지)을 읽어 화면 칸에 채울 값을 돌려준다.
 
-읽은 값은 화면에 채워 보여 주기만 한다. 사용자가 확인 · 수정한 뒤 국세청 진위확인을 따로 거친다.
+읽은 값은 화면에 채워 보여 주기만 한다. 사용자가 확인 · 수정한 뒤 저장하며, 사업자등록증은 국세청 진위확인을 따로 거친다.
 """
 
 import re
-from datetime import date
+from datetime import date, datetime
+from typing import Literal
 
 from google.genai import types
 from pydantic import BaseModel
@@ -108,3 +109,112 @@ async def read_business_registration(data: bytes, mime_type: str) -> BusinessReg
     except gemini.GeminiError as e:
         raise OcrServiceError(str(e)) from e
     return normalize(result)
+
+
+# ---------------------------------------------------------------------------
+# 채용공고 파일 → 공고 등록 칸
+# ---------------------------------------------------------------------------
+# 공고 등록 화면의 선택지와 같은 값 (PROOF_front Company.jsx CAREER_LEVELS · EMPLOYMENT_TYPES)
+CareerLevel = Literal["신입", "경력", "신입·경력", "무관"]
+EmploymentType = Literal["정규직", "계약직", "인턴", "파견직"]
+
+POSTING_PROMPT = """첨부한 파일이 채용공고인지 보고, 맞으면 공고 등록 화면에 채울 값을 읽어 주세요.
+- title: 공고 제목 (예: 백엔드 개발자 신입 채용)
+- jobCategory: 모집 직무를 짧게 (예: 백엔드, 프론트엔드, 데이터 엔지니어)
+- careerLevel: 신입 · 경력 · 신입·경력 · 무관 중 하나 (신입과 경력을 모두 받으면 신입·경력)
+- employmentType: 정규직 · 계약직 · 인턴 · 파견직 중 하나
+- location: 근무지 (예: 서울 성수)
+- closeAt: 마감 일시 (YYYY-MM-DDTHH:MM 형식, 시각이 없으면 YYYY-MM-DD). 상시 채용 · 채용 시 마감이면 null
+- sourceUrl: 공고에 적힌 지원 · 접수 링크 (http로 시작하는 주소만)
+- keywords: 공고에 나온 핵심 기술 키워드 목록 (예: Spring Boot, JPA, Docker), 최대 15개
+- description: 공고에 적힌 글자를 빠짐없이 원문 그대로 옮겨 적은 본문. 요약하거나 고치지 말고, 문단과 항목은 빈 줄로 구분하세요.
+채용공고가 아니면 isJobPosting을 false로 하세요.
+공고에 없거나 읽을 수 없는 항목은 null(목록은 빈 목록)로 두고, 절대 추측해서 채우지 마세요."""
+
+
+class _PostingLLMResult(BaseModel):
+    """Gemini response_schema 용 (내부 전용)."""
+
+    isJobPosting: bool
+    title: str | None = None
+    jobCategory: str | None = None
+    careerLevel: CareerLevel | None = None
+    employmentType: EmploymentType | None = None
+    location: str | None = None
+    closeAt: str | None = None
+    sourceUrl: str | None = None
+    keywords: list[str] = []
+    description: str | None = None
+
+
+class PostingExtraction(BaseModel):
+    """응답 (AI 서버 -> Spring). 공고 등록 칸 이름 · 길이 제한과 같다. 못 읽은 항목은 null."""
+
+    title: str | None = None  # 200자
+    jobCategory: str | None = None  # 50자
+    careerLevel: CareerLevel | None = None
+    employmentType: EmploymentType | None = None
+    location: str | None = None  # 100자
+    closeAt: str | None = None  # YYYY-MM-DDTHH:MM:SS
+    sourceUrl: str | None = None  # 500자
+    keywords: str | None = None  # 쉼표로 이은 문자열, 500자
+    description: str | None = None
+
+
+_CLOSE_AT = re.compile(r"\s*(\d{4})\D+(\d{1,2})\D+(\d{1,2})(?:\D+(\d{1,2})\D+(\d{1,2}))?\D*\s*")
+
+
+def _close_at(value: str | None) -> str | None:
+    """마감 일시를 datetime-local 칸 형식으로. 시각이 없으면 그날 23:59:59로 본다."""
+    m = _CLOSE_AT.fullmatch(value or "")
+    if not m:
+        return None
+    try:
+        hour, minute, second = (int(m.group(4)), int(m.group(5)), 0) if m.group(4) else (23, 59, 59)
+        d = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), hour, minute, second)
+    except ValueError:
+        return None
+    return d.isoformat()
+
+
+def _url(value: str | None) -> str | None:
+    value = (value or "").strip()
+    return value if re.fullmatch(r"https?://\S+", value) and len(value) <= 500 else None
+
+
+def _keywords(values: list[str]) -> str | None:
+    """중복 · 빈 값을 빼고 쉼표로 잇는다. 500자를 넘기는 키워드부터는 버린다."""
+    joined = ""
+    for keyword in dict.fromkeys(v.strip().replace(",", " ") for v in values if v and v.strip()):
+        candidate = f"{joined}, {keyword}" if joined else keyword
+        if len(candidate) > 500:
+            break
+        joined = candidate
+    return joined or None
+
+
+def normalize_posting(result: _PostingLLMResult) -> PostingExtraction:
+    """Gemini가 읽은 값을 공고 등록 칸 형식에 맞춘다. 채용공고가 아니면 모두 null."""
+    if not result.isJobPosting:
+        return PostingExtraction()
+    return PostingExtraction(
+        title=_text(result.title, 200),
+        jobCategory=_text(result.jobCategory, 50),
+        careerLevel=result.careerLevel,
+        employmentType=result.employmentType,
+        location=_text(result.location, 100),
+        closeAt=_close_at(result.closeAt),
+        sourceUrl=_url(result.sourceUrl),
+        keywords=_keywords(result.keywords),
+        description=(result.description or "").strip() or None,
+    )
+
+
+async def read_posting(data: bytes, mime_type: str) -> PostingExtraction:
+    """채용공고 파일(PDF · 이미지)을 Gemini로 한 번 읽어 칸별 값과 본문 원문을 돌려준다."""
+    contents = [types.Part.from_bytes(data=data, mime_type=mime_type), POSTING_PROMPT]
+    try:
+        result = await gemini.generate_parsed(contents, schema=_PostingLLMResult, attempts=1)
+    except gemini.GeminiError as e:
+        raise OcrServiceError(str(e)) from e
+    return normalize_posting(result)
