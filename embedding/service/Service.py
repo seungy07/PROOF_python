@@ -80,11 +80,11 @@ HEADING_SEPARATOR = re.compile(r"[:：]", maxsplit=0) if False else re.compile(r
 
 # 줄 끝이 문장부호(뒤에 따옴표·괄호 허용)면 문장이 끝난 것으로 본다.
 SENTENCE_END = re.compile(r"[.!?…。][\"'”’)\]]*$")
-LIST_START = re.compile(r"^(?:[-•·▪●■▶◆]|\d{1,2}[.)])\s*")
+LIST_START = re.compile(r"^(?:[-•·▪●■▶◆]|\d{1,2}[.)](?!\d))\s*")
 HANGUL_WRAP = re.compile(r"[가-힣]$")
 HANGUL_START = re.compile(r"^[가-힣]")
 # 줄 끝이 조사·어미로 끝나면 원래 띄어쓰기 자리로 보고 공백을 넣는다.
-WORD_END = re.compile(r"[은는을를에의서한]$")
+WORD_END = re.compile(r"(?:[,은는을를에의서한도와과로고며해면게든데]|면서|하고|하며|에서|으로)$")
 # 서명·날짜 줄을 만나면 자기소개 구간을 닫는다.
 INTRO_END = re.compile(
     r"^(?:위의?\s*(?:모든\s*)?기재\s*사항|작성자\s*[:：]|\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일$)"
@@ -97,24 +97,63 @@ PAGE_CONTINUE_MIN = 30
 
 # 줄마다 블록이 나뉜 PDF에서 위아래로 붙고 시작 위치가 같은 블록은 한 문단으로 잇는다.
 def merge_page_blocks(page) -> str:
+    blocks = []
+    for block in page.get_text("dict")["blocks"]:
+        if block["type"] != 0:
+            continue
+        lines = [
+            (line, "".join(span["text"] for span in line["spans"]))
+            for line in block["lines"]
+        ]
+        lines = [(line, text) for line, text in lines if text.strip()]
+        if lines:
+            blocks.append((block["bbox"], lines))
+
+    # 본문 오른쪽 끝. 줄이 여기까지 차지 않고 끝났으면 글자가 더 들어갈 자리가 있었다는 뜻이라
+    # 단어 경계에서 줄이 바뀐 것으로 보고 줄 끝에 공백을 남긴다.
+    right = max((line["bbox"][2] for _, lines in blocks for line, _ in lines), default=0)
+
+    def block_text(lines) -> str:
+        texts = []
+        for line, text in lines:
+            size = max((span["size"] for span in line["spans"]), default=10)
+            if (
+                right - line["bbox"][2] > size * 1.5
+                and not text.endswith(" ")
+                and not SENTENCE_END.search(text)
+            ):
+                text += " "
+            texts.append(text)
+        return "\n".join(texts)
+
+    # 이 페이지의 기본 줄 간격 = 같은 x에서 시작하는 블록 사이 간격 중 가장 작은 값
+    gaps = [
+        cur[0][1] - prev[0][3]
+        for prev, cur in zip(blocks, blocks[1:])
+        if abs(cur[0][0] - prev[0][0]) < 2 and cur[0][1] - prev[0][3] > 0
+    ]
+    base = min(gaps) if gaps else SAME_PARAGRAPH_GAP
+    threshold = max(SAME_PARAGRAPH_GAP, base * 1.4)
+
     parts: list[str] = []
     prev = None
-
-    for block in page.get_text("blocks"):
-        text = block[4].strip()
-        if block[6] != 0 or not text:
-            continue
-
-        if (
-            prev is not None
-            and block[1] - prev[3] <= SAME_PARAGRAPH_GAP
-            and abs(block[0] - prev[0]) < 2
-        ):
-            parts[-1] += "\n" + text
-        else:
-            parts.append(text)
-        prev = block
-
+    first_of_part = False
+    for bbox, lines in blocks:
+        text = block_text(lines).strip("\r\n")
+        if prev is not None and bbox[1] - prev[3] <= threshold:
+            indent = prev[0] - bbox[0]
+            size = max((s["size"] for s in lines[0][0]["spans"]), default=10)
+            same_x = abs(indent) < 2
+            # 문단 첫 줄만 들여 쓴 경우: 앞 블록이 문단의 첫 블록이고 글자 3개 폭 이내로 들어가 있음
+            first_line_indent = first_of_part and 2 <= indent <= size * 3
+            if same_x or first_line_indent:
+                parts[-1] += "\n" + text
+                prev = bbox
+                first_of_part = False
+                continue
+        parts.append(text)
+        prev = bbox
+        first_of_part = True
     return "\n\n".join(parts)
 
 
@@ -123,6 +162,7 @@ def join_wrapped_lines(lines: list[str]) -> str:
     blocks: list[str] = []
     current = ""
 
+    prev_raw = ""
     for raw in lines:
         line = " ".join(raw.split())
         if not line:
@@ -136,14 +176,24 @@ def join_wrapped_lines(lines: list[str]) -> str:
         elif SENTENCE_END.search(current) or LIST_START.match(line):
             current += "\n" + line
         # 한글 글자 단위 줄바꿈으로 끊긴 단어는 공백 없이 잇는다.
+        # 원래 줄 끝에 공백이 남아 있으면 단어 단위 줄바꿈이므로 띄어 쓴다.
+        # 숫자 바로 뒤에서 줄이 바뀐 경우(1.4 / 초)는 단위가 이어지는 것으로 보고 붙인다.
+        elif (
+            re.search(r"\d$", current)
+            and HANGUL_START.match(line)
+            and not prev_raw[-1:].isspace()
+        ):
+            current += line
         elif (
             HANGUL_WRAP.search(current)
             and HANGUL_START.match(line)
             and not WORD_END.search(current)
+            and not prev_raw[-1:].isspace()
         ):
             current += line
         else:
             current += " " + line
+        prev_raw = raw
 
     if current:
         blocks.append(current)
@@ -213,7 +263,7 @@ def load_pdf_paragraphs(path: str) -> str:
                 continue
 
             # 앞 페이지가 긴 줄에서 문장이 끝나지 않았으면 다음 페이지로 이어지는 문단이다.
-            last_line = text.rsplit("\n", 1)[-1]
+            last_line = text.rsplit("\n", 1)[-1].rstrip()
             if len(last_line) >= PAGE_CONTINUE_MIN and not SENTENCE_END.search(last_line):
                 text += "\n" + page_text
             else:
