@@ -1,0 +1,79 @@
+# deploy 브랜치에 푸시하면 AWS 서버(proof.p-e.kr)에 자동 배포한다
+# 세 저장소(PROOF_back · PROOF_front · PROOF_python)에 같은 파일을 .github/workflows/deploy.yml 로 둔다
+#
+# 1) GitHub 전용 AWS 역할(OIDC)로 잠깐 로그인 — 저장소에 AWS 키도, SSH 키도 두지 않는다 (Secret 필요 없음)
+# 2) 코드를 묶어 배포용 S3 버킷에 올린다 (7일 뒤 자동 삭제)
+# 3) SSM으로 서버에 배포 명령을 보낸다 — 포트를 열지 않는다. 이 역할이 실행할 수 있는 건 SSM 문서 proof-deploy 하나뿐
+#    서버 스크립트가 배포용 수정 덧붙이기 → 빌드 → 교체 → 기동 확인
+#    (빌드가 실패하면 기존 서버를 그대로 두고, 새 버전이 안 뜨면 이전 버전으로 되돌린다)
+# 4) 명령이 끝날 때까지 기다렸다가 서버 출력을 그대로 보여 준다. 실패면 이 실행도 실패(빨간 X)
+name: 서버 자동 배포
+
+on:
+  push:
+    branches: [deploy]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "deploy = 실제 배포 / dry = 빌드까지만 시험 (서버 그대로)"
+        type: choice
+        options: [deploy, dry]
+        default: deploy
+
+permissions:
+  id-token: write   # AWS 역할 로그인(OIDC)에 필요
+  contents: read
+
+concurrency:
+  group: proof-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_ROLE: arn:aws:iam::628773055321:role/proof-github-deploy
+  AWS_REGION: ap-northeast-2
+  BUCKET: proof-deploy-628773055321
+  INSTANCE_ID: i-05813f76dc91cfde7
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: 코드 묶어서 S3에 올리기
+        id: up
+        run: |
+          REPO="${{ github.event.repository.name }}"
+          SHA="${GITHUB_SHA::7}"
+          KEY="deploy/$REPO/$SHA-$GITHUB_RUN_ID.tgz"
+          git archive --format=tar.gz HEAD > /tmp/src.tgz
+          aws s3 cp /tmp/src.tgz "s3://$BUCKET/$KEY" --only-show-errors
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA"   >> "$GITHUB_OUTPUT"
+          echo "key=$KEY"   >> "$GITHUB_OUTPUT"
+
+      - name: SSM으로 서버에 배포
+        run: |
+          MODE="${{ inputs.mode || 'deploy' }}"
+          CID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name proof-deploy \
+            --comment "github ${{ steps.up.outputs.repo }} ${{ steps.up.outputs.sha }} run $GITHUB_RUN_ID" \
+            --parameters "repo=${{ steps.up.outputs.repo }},sha=${{ steps.up.outputs.sha }},key=${{ steps.up.outputs.key }},mode=$MODE" \
+            --query Command.CommandId --output text)
+          echo "SSM 명령 $CID ($MODE)"
+          # 끝날 때까지 기다림 (최대 40분)
+          for i in $(seq 1 240); do
+            sleep 10
+            ST=$(aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" \
+                   --query Status --output text 2>/dev/null || echo Pending)
+            case "$ST" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" \
+            --query StandardOutputContent --output text
+          echo "----- 결과: $ST -----"
+          [ "$ST" = Success ]
