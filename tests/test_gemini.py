@@ -1,6 +1,7 @@
 """Gemini 공통 호출 — 가짜 응답으로 재시도 · 모델 전환 · 동시 요청 수 제한을 확인한다."""
 
 import asyncio
+import itertools
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +35,7 @@ def fake(monkeypatch):
         return result
 
     client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
-    monkeypatch.setattr(gemini, "get_client", lambda: client)
+    monkeypatch.setattr(gemini, "get_clients", lambda: (client,))
     monkeypatch.setattr(gemini, "get_models", lambda: MODELS)
     monkeypatch.setattr(gemini.time, "sleep", lambda seconds: None)
     return state
@@ -168,3 +169,57 @@ def test_generate_parsed_does_not_block_other_requests(fake):
 
     fake.answer = answer
     assert asyncio.run(run())
+
+
+# ---- API 키 두 개 ----
+
+@pytest.fixture
+def two_keys(monkeypatch):
+    """키 두 개짜리 가짜 클라이언트. 부른 키 이름은 keys에 쌓인다."""
+    state = SimpleNamespace(keys=[], answer=lambda key, number: "ok")
+
+    def client(name):
+        def generate_content(model, contents, config):
+            state.keys.append(name)
+            result = state.answer(name, len(state.keys))
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
+    monkeypatch.setattr(gemini, "get_clients", lambda: (client("A"), client("B")))
+    monkeypatch.setattr(gemini, "get_models", lambda: MODELS)
+    monkeypatch.setattr(gemini, "_turns", itertools.count())
+    monkeypatch.setattr(gemini.time, "sleep", lambda seconds: pytest.fail("키가 남아 있으면 기다리지 않아야 함"))
+    return state
+
+
+def test_requests_alternate_between_keys(two_keys):
+    for _ in range(4):
+        gemini.generate("질문")
+    assert two_keys.keys == ["A", "B", "A", "B"]
+
+
+def test_rate_limited_key_switches_to_other_key_without_waiting(two_keys):
+    two_keys.answer = lambda key, number: api_error(429) if key == "A" else "ok"
+    assert gemini.generate("질문") == "ok"
+    assert two_keys.keys == ["A", "B"]
+
+
+def test_keys_from_env(monkeypatch):
+    gemini.get_clients.cache_clear()
+    monkeypatch.setenv("GEMINI_API_KEY", "first")
+    monkeypatch.setenv("GEMINI_API_KEY_2", " first ")
+    assert len(gemini.get_clients()) == 1  # 같은 키는 한 번만
+
+    gemini.get_clients.cache_clear()
+    monkeypatch.setenv("GEMINI_API_KEY_2", "second")
+    assert len(gemini.get_clients()) == 2
+
+    gemini.get_clients.cache_clear()
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GEMINI_API_KEY_2", "")
+    with pytest.raises(gemini.GeminiError):
+        gemini.get_clients()
+    gemini.get_clients.cache_clear()
