@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import itertools
 import logging
 import os
 import random
@@ -41,6 +42,11 @@ MIN_CALL_TIMEOUT = 10  # Gemini가 허용하는 가장 짧은 제한 시간(초)
 
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT_CALLS)
 
+# API 키 여러 개를 요청마다 번갈아 쓴다. 키마다 요청 한도(429)가 따로라서 한도에 덜 걸린다.
+KEY_ENV_NAMES = ("GEMINI_API_KEY", "GEMINI_API_KEY_2")
+_turns = itertools.count()
+_turns_lock = threading.Lock()
+
 
 class GeminiError(Exception):
     """재시도와 모델 전환을 모두 했지만 답을 받지 못한 경우."""
@@ -50,12 +56,24 @@ class GeminiBusy(GeminiError):
     """동시 요청이 많아 제한 시간 안에 차례가 오지 않은 경우."""
 
 
+# .env의 GEMINI_API_KEY, GEMINI_API_KEY_2 중 값이 있는 키마다 클라이언트를 하나씩 만든다.
 @lru_cache
-def get_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
+def get_clients() -> tuple[genai.Client, ...]:
+    keys = [os.getenv(name, "").strip() for name in KEY_ENV_NAMES]
+    keys = list(dict.fromkeys(key for key in keys if key))
+    if not keys:
         raise GeminiError("GEMINI_API_KEY가 비어 있어요. 프로젝트 루트의 .env를 확인해 주세요.")
-    return genai.Client(api_key=api_key)
+    return tuple(genai.Client(api_key=key) for key in keys)
+
+
+def get_client() -> genai.Client:
+    return get_clients()[0]
+
+
+# 요청마다 시작 키를 하나씩 돌려서 키들에 요청을 고르게 나눈다.
+def _next_turn() -> int:
+    with _turns_lock:
+        return next(_turns)
 
 
 # .env의 GEMINI_MODEL을 먼저 쓰고, 막히면 GEMINI_FALLBACK_MODELS(쉼표로 구분)를 차례로 쓴다.
@@ -72,21 +90,31 @@ def generate(
     attempts: int = ATTEMPTS_PER_MODEL,
     timeout: float = TOTAL_TIMEOUT,
 ) -> types.GenerateContentResponse:
-    """Gemini 답을 돌려준다. 일시 오류는 다시 시도하고, 계속 실패하면 다음 모델로 넘어간다."""
-    client = get_client()
+    """Gemini 답을 돌려준다. 일시 오류는 다시 시도하고, 계속 실패하면 다음 모델로 넘어간다.
+
+    API 키가 여러 개면 요청마다 시작 키를 번갈아 고르고, 다시 시도할 때마다 다음 키를 쓴다.
+    한도 초과(429)는 키마다 따로이므로 다른 키가 남아 있으면 기다리지 않고 바로 그 키로 보낸다.
+    """
+    clients = get_clients()
+    turn = _next_turn()
     config = config or types.GenerateContentConfig()
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
 
     for model in get_models():
         for attempt in range(1, attempts + 1):
+            key_index = (turn + attempt - 1) % len(clients)
             try:
-                return _call(client, model, contents, config, deadline)
+                return _call(clients[key_index], model, contents, config, deadline)
             except errors.APIError as error:
                 if error.code not in RETRYABLE_CODES:
                     raise GeminiError(f"Gemini 호출 실패 ({error.code}, {model})") from error
                 last_error = error
-                logger.warning("Gemini %s 일시 오류 %s (%d/%d)", model, error.code, attempt, attempts)
+                logger.warning(
+                    "Gemini %s 일시 오류 %s (키 %d, %d/%d)", model, error.code, key_index + 1, attempt, attempts
+                )
+                if error.code == 429 and attempt % len(clients) != 0:
+                    continue  # 아직 안 써 본 키가 있으면 기다리지 않고 바로 다음 키로
             except CONNECTION_ERRORS as error:
                 # 응답이 없는 모델을 계속 기다리면 시간이 모자라므로 바로 다음 모델로 넘어간다.
                 last_error = error
