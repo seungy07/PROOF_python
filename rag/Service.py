@@ -13,7 +13,7 @@ from rag.Exceptions import (
     PostingUnavailable,
     RecommendationFailed,
 )
-from PROOF_python.rag.utils import analyze_posting
+from rag.utils import analyze_posting
 from rag.Repository import (
     check_match_versions,
     check_posting_version,

@@ -11,7 +11,7 @@ from pgvector.psycopg import register_vector
 from embedding.service.Exceptions import PostingTextMissing, VersionConflict
 
 if TYPE_CHECKING:
-    from PROOF_python.embedding.service.utils import Requirement
+    from embedding.service.utils import Requirement
 
 load_dotenv()
 

@@ -10,7 +10,7 @@ from embedding.service.Exceptions import (
     VersionConflict,
 )
 # Requirement는 테스트가 Service.Requirement로 참조하므로 함께 가져온다.
-from PROOF_python.embedding.service.utils import (
+from embedding.service.utils import (
     extract_cover_letter_text,
     extract_requirements,
     get_embedding,
