@@ -13,7 +13,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pgvector.psycopg import register_vector
 from pydantic import BaseModel
 
-from core import gemini
+from core import file_crypto, gemini
 from embedding.service.onnx_model import OnnxEmbeddingModel
 
 load_dotenv()
@@ -220,9 +220,10 @@ class RequirementsMissing(Exception):
 
 
 # Spring이 전달한 로컬 경로에서 원본 파일을 읽는다.
+# Spring이 암호화해 저장한 파일은 같은 키로 복호화한다 (암호화 전 평문 파일은 그대로).
 def read_file(path: str) -> bytes:
     with open(path, "rb") as file:
-        return file.read()
+        return file_crypto.decrypt(file.read())
 
 
 def load_text(path: str, timeout: float = gemini.TOTAL_TIMEOUT) -> str:
