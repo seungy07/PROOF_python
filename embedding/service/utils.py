@@ -10,7 +10,7 @@ from google.genai import types
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel
 
-from core import gemini
+from core import file_crypto, gemini
 from embedding.service.onnx_model import OnnxEmbeddingModel
 
 
@@ -45,9 +45,10 @@ def load_text(path: str, timeout: float = gemini.TOTAL_TIMEOUT) -> str:
 
 
 # Spring이 전달한 로컬 경로에서 원본 파일을 읽는다.
+# Spring이 암호화해 저장한 파일은 같은 키로 복호화한다 (암호화 전 평문 파일은 그대로).
 def read_file(path: str) -> bytes:
     with open(path, "rb") as file:
-        return file.read()
+        return file_crypto.decrypt(file.read())
 
 
 # ---- 청크 분할·임베딩 (ingest_doc · ingest_posting · search_chunks) ----

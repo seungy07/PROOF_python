@@ -68,12 +68,12 @@ def test_bad_key_config_is_rejected():
 
 def test_read_file_decrypts_with_env_keys(tmp_path, monkeypatch):
     try:
-        from embedding.service import Service
+        from embedding.service import utils
     except FileNotFoundError:
-        pytest.skip("임베딩 모델 파일이 없어 Service를 불러올 수 없음 (서버 · 모델 받은 PC에서 확인)")
+        pytest.skip("임베딩 모델 파일이 없어 utils를 불러올 수 없음 (서버 · 모델 받은 PC에서 확인)")
 
     monkeypatch.setattr(fc, "env_keys", lambda: KEYS)
     path = tmp_path / "resume.md"
     path.write_bytes(fc.encrypt("# README".encode(), KEYS, 1))
 
-    assert Service.read_file(str(path)) == b"# README"
+    assert utils.read_file(str(path)) == b"# README"
