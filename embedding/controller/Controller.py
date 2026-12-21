@@ -48,6 +48,6 @@ def ingest_posting(req: PostingRequest) -> dict:
 
 
 # 사용자가 선택한 자료 버전 안에서 유사 문단을 찾는다.
-@router.post("/search")
-def search(req: SearchRequest) -> list[dict]:
-    return Service.search_chunks(req.query, req.version_ids, req.limit)
+# @router.post("/search")
+# def search(req: SearchRequest) -> list[dict]:
+#     return Service.search_chunks(req.query, req.version_ids, req.limit)
