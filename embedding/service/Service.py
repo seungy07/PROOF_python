@@ -86,14 +86,9 @@ def ingest_posting(
     requirement_vectors = model.encode_query(contents, normalize_embeddings=True)
 
     # 대표 벡터는 필수·우대 요건과 담당 업무로 만든다.
-    job_indexes = [
-        index
-        for index, requirement in enumerate(requirements)
-        if requirement.kind != "TALENT"
-    ]
     posting_vector = get_posting_vector(
-        [contents[index] for index in job_indexes],
-        [requirement_vectors[index] for index in job_indexes],
+        [requirement.kind for requirement in requirements],
+        requirement_vectors,
     )
 
     save_posting(
