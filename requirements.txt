@@ -16,6 +16,9 @@ google-genai==3.8.0
 onnxruntime==1.32.0
 transformers==5.27.0
 
+# 업로드 파일 복호화 (AES-256-GCM, Spring과 같은 키)
+cryptography==51.0.1
+
 # PDF 텍스트 추출
 pymupdf==2.2
 
