@@ -1,7 +1,10 @@
 # 임베딩 Service의 대표 함수(ingest_doc, ingest_posting, search_chunks)가 쓰는 보조 함수를 모은다.
 # 같이 쓰이는 함수끼리 구역으로 묶고, 구역 안에서는 부르는 함수 바로 아래에 불리는 함수를 둔다.
+import logging
 import mimetypes
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
 import numpy as np
@@ -13,6 +16,8 @@ from pydantic import BaseModel
 from core import file_crypto, gemini
 from embedding.service.onnx_model import OnnxEmbeddingModel
 
+logger = logging.getLogger(__name__)
+
 
 # ---- 원문 읽기 (ingest_doc · ingest_posting) ----
 
@@ -23,25 +28,119 @@ def load_text(path: str, timeout: float = gemini.TOTAL_TIMEOUT) -> str:
         return data.decode("utf-8")
 
     if path.lower().endswith(".pdf"):
-        # 각 페이지의 텍스트 블록 사이에 빈 줄을 넣는다.
-        with pymupdf.open(stream=data, filetype="pdf") as document:
-            return "\n\n".join(
-                block[4]
-                for page in document
-                for block in page.get_text("blocks")
-                if block[6] == 0
-            )
+        return load_pdf_text(data, timeout)
 
     # 공고 이미지의 텍스트는 Gemini로 추출한다.
     mime_type = mimetypes.guess_type(path)[0] or "image/png"
+    return read_image_text(data, mime_type, timeout)
+
+
+IMAGE_TEXT_PROMPT = "이미지 속 텍스트를 빠짐없이 그대로 옮겨 적어 줘. 문단은 빈 줄로 구분해 줘."
+# PDF에는 글자 없는 장식 그림도 있어서, "텍스트가 없습니다" 같은 안내 문장이 본문에 섞이지 않게 정해진 표시로 답하게 한다.
+NO_TEXT = "NO_TEXT"
+PDF_IMAGE_PROMPT = f"{IMAGE_TEXT_PROMPT} 텍스트가 없으면 {NO_TEXT} 한 단어만 답해 줘."
+
+
+def read_image_text(data: bytes, mime_type: str, timeout: float, prompt: str = IMAGE_TEXT_PROMPT) -> str:
     response = gemini.generate(
         [
             types.Part.from_bytes(data=data, mime_type=mime_type),
-            "이미지 속 텍스트를 빠짐없이 그대로 옮겨 적어 줘. 문단은 빈 줄로 구분해 줘.",
+            prompt,
         ],
         timeout=timeout,
     )
     return response.text or ""
+
+
+# 글자가 이보다 적고 이미지가 있는 페이지는 스캔본으로 보고 Gemini로 읽는다. 샘플 PDF의 가장 짧은 페이지는 125자다.
+SCANNED_PAGE_MAX_CHARS = 50
+SCANNED_PAGE_DPI = 150
+SCANNED_PAGE_WORKERS = 2  # Gemini 동시 요청 6자리 중 스캔 PDF 하나가 쓰는 자리 수
+# 글이 있는 페이지라도 쪽 면적의 이 비율 이상인 그림(구성도 · 그래프 · 스크린샷)은 그 영역만 잘라 Gemini로 읽는다. 아이콘은 걸리지 않는다.
+FIGURE_MIN_AREA_RATIO = 0.15
+# 문서 하나에서 Gemini로 읽는 이미지(스캔 페이지 + 그림) 수 상한. 2장씩 읽어도 90초 안에 끝나게 한다.
+MAX_GEMINI_IMAGES = 12
+
+
+# 각 페이지의 텍스트 블록 사이에 빈 줄을 넣는다.
+# 글자를 직접 읽을 수 있는 부분은 원문 그대로 쓰고, Gemini로는 이미지 속 글자만 읽는다.
+# - 글자가 거의 없는 스캔 페이지는 페이지 전체를 읽는다.
+# - 글이 있는 페이지의 큰 그림은 그 영역만 읽어 페이지 글 뒤에 붙인다.
+# 이미지는 SCANNED_PAGE_WORKERS장씩 동시에 읽고, 모두 timeout 안에 끝나게 하며, MAX_GEMINI_IMAGES장을 넘으면 나머지는 읽지 않는다.
+# PDF 문서 객체는 스레드 사이에 나눠 쓰지 않도록 이미지 변환은 이 스레드에서 하고 Gemini 호출만 나눠 보낸다.
+def load_pdf_text(data: bytes, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    pages = []
+    submitted = 0
+    with ThreadPoolExecutor(max_workers=SCANNED_PAGE_WORKERS) as pool:
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            for page in document:
+                blocks = [block for block in page.get_text("blocks") if block[6] == 0]
+                text = "\n\n".join(block[4] for block in blocks)
+                if len(text.strip()) < SCANNED_PAGE_MAX_CHARS and page.get_images():
+                    clips = [None]
+                else:
+                    clips = figure_rects(page, blocks)
+                images = []
+                for clip in clips:
+                    if submitted >= MAX_GEMINI_IMAGES:
+                        logger.warning("페이지 %d: 이미지가 %d장을 넘어 Gemini로 읽지 않았어요.", page.number + 1, MAX_GEMINI_IMAGES)
+                        break
+                    image = page.get_pixmap(dpi=SCANNED_PAGE_DPI, clip=clip).tobytes("png")
+                    images.append(pool.submit(read_scanned_image, image, page.number + 1, deadline))
+                    submitted += 1
+                pages.append((text, clips == [None], images))
+
+        texts = []
+        for text, scanned, images in pages:
+            read = [future.result() for future in images]
+            if scanned:
+                texts.append(read[0] if read and read[0] else text)
+            else:
+                texts.append("\n\n".join(part for part in [text, *read] if part))
+    return "\n\n".join(text for text in texts if text)
+
+
+# 쪽 면적의 FIGURE_MIN_AREA_RATIO 이상인 그림 영역을 위에서 아래 순서로 돌려준다. 같은 자리에 겹쳐 놓인 그림은 한 번만 센다.
+# 그림 위에 글이 SCANNED_PAGE_MAX_CHARS자 이상 놓여 있으면 같은 글을 두 번 읽게 되므로 건너뛴다. 글이 깔린 배경 그림 속 글자는 읽지 않는다.
+def figure_rects(page, blocks) -> list:
+    page_area = page.rect.width * page.rect.height
+    rects = []
+    for info in page.get_image_info():
+        rect = pymupdf.Rect(info["bbox"]) & page.rect
+        if rect.is_empty or rect.width * rect.height < page_area * FIGURE_MIN_AREA_RATIO:
+            continue
+        if any(abs(rect.x0 - other.x0) < 1 and abs(rect.y0 - other.y0) < 1 for other in rects):
+            continue
+        if text_length_inside(rect, blocks) >= SCANNED_PAGE_MAX_CHARS:
+            continue
+        rects.append(rect)
+    return sorted(rects, key=lambda rect: (rect.y0, rect.x0))
+
+
+# 면적의 절반 이상이 rect 안에 들어 있는 텍스트 블록의 글자 수를 더한다.
+def text_length_inside(rect, blocks) -> int:
+    total = 0
+    for block in blocks:
+        box = pymupdf.Rect(block[:4])
+        overlap = box & rect
+        if not overlap.is_empty and overlap.width * overlap.height >= box.width * box.height / 2:
+            total += len(block[4].strip())
+    return total
+
+
+# Gemini가 다시 시도해도 읽지 못하면 그 페이지는 직접 읽은 글자만 쓴다 (예전과 같은 결과).
+def read_scanned_image(image: bytes, page_number: int, deadline: float) -> str:
+    remaining = deadline - time.monotonic()
+    if remaining < gemini.MIN_CALL_TIMEOUT:
+        logger.warning("페이지 %d 이미지: 시간이 모자라 Gemini로 읽지 않았어요.", page_number)
+        return ""
+    try:
+        text = read_image_text(image, "image/png", remaining, PDF_IMAGE_PROMPT).strip()
+        return "" if text.startswith(NO_TEXT) else text
+    except gemini.GeminiError as error:
+        logger.warning("페이지 %d 이미지를 Gemini로 읽지 못했어요: %s", page_number, error)
+        return ""
 
 
 # Spring이 전달한 로컬 경로에서 원본 파일을 읽는다.
