@@ -7,7 +7,10 @@ import secrets
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+from core.metrics import record_request
 
 from embedding.controller.Controller import router as embedding_router
 from feedback.Controller import router as feedback_router
@@ -25,7 +28,8 @@ app = FastAPI(title="프루프 AI 서버")
 # ---- 내부 키 검사 (Spring -> AI 서버) ----
 # 아래 경로를 뺀 모든 요청에 X-Internal-Key 헤더를 확인합니다.
 # INTERNAL_API_KEY 가 비어 있으면 로컬 개발용으로 검사를 건너뜁니다.
-PUBLIC_PATHS = {"/health", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
+# /metrics 는 Prometheus가 가져간다 (이 서버는 밖에 열지 않으므로 키 없이)
+PUBLIC_PATHS = {"/health", "/metrics", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
 
 
 @app.middleware("http")
@@ -37,6 +41,10 @@ async def check_internal_key(request: Request, call_next):
             return JSONResponse(status_code=401, content={"detail": "유효하지 않은 내부 키입니다."})
     return await call_next(request)
 
+
+# 요청마다 걸린 시간 · 결과 코드를 지표로 남긴다 (나중에 등록한 미들웨어가 먼저 돈다 → 키 검사로 막힌 401도 센다)
+app.middleware("http")(record_request)
+
 app.include_router(embedding_router)
 
 # ---- 기능별 라우터 등록 ----
@@ -46,6 +54,12 @@ app.include_router(ocr_router)  # POST /ocr/business-registration · /ocr/postin
 app.include_router(experience_router)  # POST /experience/extract  자료를 경험별로 정리
 
 app.include_router(chatbot_router)  # POST /chat  이용 안내 챗봇   ← 추가
+
+@app.get("/metrics", include_in_schema=False)
+def metrics() -> Response:
+    """Prometheus 지표 (Gemini 호출 · API 응답 시간)"""
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
 
 @app.get("/health")
 def health_check() -> dict[str, str]:
