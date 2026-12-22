@@ -53,8 +53,7 @@ def read_file(path: str) -> bytes:
 
 # ---- 청크 분할·임베딩 (ingest_doc · ingest_posting · search_chunks) ----
 
-MODEL_ID = "onnx-community/embeddinggemma-300m-ONNX"
-MAX_TOKENS = 2048
+MODEL_ID = "Snowflake/snowflake-arctic-embed-m-v2.0"
 
 # 시작할 때 임베딩 모델을 한 번 불러온다.
 model = OnnxEmbeddingModel()
@@ -348,14 +347,15 @@ def extract_requirements(
     return response.parsed or []
 
 
-# 공고 요건을 합쳐 대표 벡터를 만들고, 길이 제한을 넘으면 요건 벡터 평균을 쓴다.
-def get_posting_vector(contents: list[str], req_vectors):
-    if not contents:
+# 공고 대표 벡터에 요건 종류별로 반영하는 비율. 인재상(TALENT)은 넣지 않는다.
+POSTING_WEIGHTS = {"REQUIRED": 2, "DUTY": 2, "PREFERRED": 1}
+
+
+# 요건 벡터의 가중 평균으로 공고 대표 벡터를 만든다.
+def get_posting_vector(kinds: list[str], req_vectors):
+    weights = [POSTING_WEIGHTS.get(kind, 0) for kind in kinds]
+    if not any(weights):
         return None
 
-    joined = "\n".join(contents)
-    if len(model.tokenizer.tokenize(joined)) <= MAX_TOKENS:
-        return model.encode_document(joined, normalize_embeddings=True)
-
-    mean = np.mean(req_vectors, axis=0)
+    mean = np.average(req_vectors, axis=0, weights=weights)
     return mean / np.linalg.norm(mean)

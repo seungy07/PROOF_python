@@ -5,18 +5,19 @@ import onnxruntime as ort
 from transformers import AutoTokenizer
 
 # 모델 파일은 README의 받기 명령으로 이 폴더에 미리 받아 둔다(저장소에는 올리지 않음).
-# 출처: onnx-community/embeddinggemma-300m-ONNX, revision 5090578d9565bb06545b4552f76e6bc2c93e4a66
+# 출처: Snowflake/snowflake-arctic-embed-m-v2.0, revision 95c2741480856aa9666782eb4afe11959938017f
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DEFAULT_MODEL_DIR = os.path.join(PROJECT_ROOT, "models", "embeddinggemma-300m-onnx")
-QUERY_PROMPT = "task: search result | query: "
-DOCUMENT_PROMPT = "title: none | text: "
-# MRL: 768차원 출력의 앞 256개만 쓴다(DB 컬럼 vector(256)과 맞춰야 함). 품질은 768과 같고 저장 공간은 약 1/3.
+DEFAULT_MODEL_DIR = os.path.join(PROJECT_ROOT, "models", "snowflake-arctic-embed-m-v2.0-onnx")
+# 질의에만 접두어를 붙이는 모델이다.
+QUERY_PROMPT = "query: "
+DOCUMENT_PROMPT = ""
+# MRL: 768차원 출력의 앞 256개만 쓴다(DB 컬럼 vector(256)과 맞춰야 함). 저장 공간은 768의 약 1/3.
 EMBEDDING_DIM = 256
 
 
-# ONNX q8 모델을 SentenceTransformer와 같은 이름(encode_query, encode_document, tokenizer)으로 쓰게 감싼다.
+# ONNX int8 모델을 SentenceTransformer와 같은 이름(encode_query, encode_document, tokenizer)으로 쓰게 감싼다.
 class OnnxEmbeddingModel:
-    def __init__(self, model_dir: str = DEFAULT_MODEL_DIR, batch_size: int = 16):
+    def __init__(self, model_dir: str = DEFAULT_MODEL_DIR, batch_size: int = 1):
         model_path = os.path.join(model_dir, "onnx", "model_quantized.onnx")
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"임베딩 모델 파일이 없어요: {model_path}. README의 모델 받기 명령을 먼저 실행해 주세요.")
@@ -29,8 +30,10 @@ class OnnxEmbeddingModel:
         items = [texts] if single else list(texts)
         out = []
         for i in range(0, len(items), self.batch_size):
-            enc = self.tokenizer([prompt + t for t in items[i:i + self.batch_size]], padding=True, return_tensors="np")
-            vectors = self.session.run(["sentence_embedding"], {"input_ids": enc["input_ids"].astype(np.int64), "attention_mask": enc["attention_mask"].astype(np.int64)})[0][:, :EMBEDDING_DIM]
+            # 토크나이저 파일에 512토큰 자르기가 저장돼 있어 끈다(모델 한도는 8192토큰).
+            enc = self.tokenizer([prompt + t for t in items[i:i + self.batch_size]], padding=True, truncation=False, return_tensors="np")
+            # 문장 벡터는 첫 토큰(CLS)의 출력이다.
+            vectors = self.session.run(["token_embeddings"], {"input_ids": enc["input_ids"].astype(np.int64), "attention_mask": enc["attention_mask"].astype(np.int64)})[0][:, 0, :EMBEDDING_DIM]
             if normalize_embeddings:
                 vectors = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
             out.append(vectors)
