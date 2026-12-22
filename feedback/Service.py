@@ -36,7 +36,7 @@ PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "feedback.txt"
 
 MAX_CONCURRENT_QUESTIONS = 3
 
-MAX_EDITS = 4  # 문항당 첨삭 문장 수
+MAX_EDITS = 6  # 문항당 첨삭 문장 수 (자기소개 전체를 한 문항으로 받을 때도 문항마다 고르게 나오도록 여유 있게)
 MAX_MISSING_CARDS_PER_QUESTION = 1  # 문항당 누락 카드 수 (같은 요건을 여러 문항에 반복하지 않음)
 TITLE_MAX = 40  # 카드 제목 최대 글자
 FEEDBACK_MAX = 60  # 요건별 수정 방향 최대 글자
@@ -440,6 +440,35 @@ def find_sentence(target: str, sentences: list[str]) -> int | None:
     return best_i if best_ratio >= SENTENCE_MATCH_RATIO else None
 
 
+CLAUSE_MIN = 10  # 문장 일부 인용으로 인정할 최소 글자 수 (_norm 기준)
+
+
+def find_containing_sentence(target: str, sentences: list[str]) -> int | None:
+    """Gemini 가 문장의 일부(쉼표 뒤 절 등)만 인용했을 때, 그 부분이 들어 있는 원문 문장을 찾습니다."""
+    t = _norm(target)
+    if len(t) < CLAUSE_MIN:
+        return None
+    for i, s in enumerate(sentences):
+        if t in _norm(s):
+            return i
+    return None
+
+
+def find_tail_clause(target: str, sentences: list[str]) -> tuple[int | None, str]:
+    """인용이 원문 문장의 뒷부분이면 (문장 번호, 인용 앞에 있던 부분)을 돌려줍니다.
+
+    예) 원문 "A 했고, B 했습니다." / 인용 "B 했습니다." → 추천 문장 앞에 "A 했고, " 를 붙여 문장 전체를 바꿉니다.
+    """
+    frag = target.strip().rstrip(".")
+    if len(_norm(frag)) < CLAUSE_MIN:
+        return None, ""
+    for i, s in enumerate(sentences):
+        body = s.strip().rstrip(".")
+        if body.endswith(frag) and len(body) > len(frag):
+            return i, body[: len(body) - len(frag)]
+    return None, ""
+
+
 def _clip(text: str, limit: int) -> str:
     text = text.strip()
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
@@ -558,6 +587,8 @@ def build_requirement_results(
         quote = None
         if c and c.quote.strip():
             idx = find_sentence(c.quote, sentences)
+            if idx is None:
+                idx = find_containing_sentence(c.quote, sentences)
             if idx is not None:
                 quote = sentences[idx]  # 원문 그대로 돌려줌
             else:
@@ -619,6 +650,23 @@ def _invented_facts(after: str, facts: str) -> list[str]:
     return [t for t in tokens if (t[0].isdigit() or len(t) >= 2) and t.lower() not in known]
 
 
+REPEAT_MIN = 6  # 앞뒤 문장과 겹친다고 볼 최소 글자 수 (_norm 기준)
+
+
+def _repeats_neighbor(sentences: list[str], idx: int, after: str) -> str | None:
+    """추천 문장에 새로 들어간 말이 바로 앞뒤 문장에 이미 있으면 그 말을 돌려줍니다 (= 중복 첨삭)."""
+    a, before = _norm(after), _norm(sentences[idx])
+    for j in (idx - 1, idx + 1):
+        if not 0 <= j < len(sentences):
+            continue
+        n = _norm(sentences[j])
+        for m in difflib.SequenceMatcher(a=a, b=n, autojunk=False).get_matching_blocks():
+            piece = a[m.a : m.a + m.size]
+            if m.size >= REPEAT_MIN and piece not in before:
+                return piece
+    return None
+
+
 def build_suggestions(
     edits: list[_LLMEdit], sentences: list[str], experiences: list[Experience]
 ) -> tuple[list[Suggestion], dict[int, Suggestion], dict[int, list[Suggestion]]]:
@@ -656,6 +704,11 @@ def build_suggestions(
         )
         if e.before.strip():
             idx = find_sentence(e.before, sentences)
+            if idx is None and after:
+                # 긴 문장의 뒤쪽 절만 인용한 경우: 앞부분을 붙여 문장 전체를 바꾸는 첨삭으로 만든다.
+                idx, head = find_tail_clause(e.before, sentences)
+                if idx is not None:
+                    after = head + after
             if idx is None or idx in replace_at:
                 logger.warning("원문에 없는 문장 첨삭 무시: %s", e.before[:40])
                 continue
@@ -664,6 +717,10 @@ def build_suggestions(
             lost = _lost_facts(sentences[idx], after or "")
             if lost:  # 다듬다가 기술명·수치를 지우면 버림 (삭제도 마찬가지)
                 logger.warning("기술명·수치를 지우는 첨삭 무시 %s: %s", lost, sentences[idx][:40])
+                continue
+            repeated = _repeats_neighbor(sentences, idx, after or "") if after else None
+            if repeated:  # 바로 앞뒤 문장에 있는 말을 다시 넣으면 중복이 되므로 버림
+                logger.warning("앞뒤 문장을 되풀이하는 첨삭 무시 (%s): %s", repeated, sentences[idx][:40])
                 continue
             # 글자가 같으면 줄을 이으며 어긋난 띄어쓰기를 바로잡은 Gemini 쪽 문장을 보여 줍니다.
             before = e.before.strip() if _norm(e.before) == _norm(sentences[idx]) else sentences[idx]
