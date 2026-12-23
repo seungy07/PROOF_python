@@ -36,7 +36,8 @@ PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "feedback.txt"
 
 MAX_CONCURRENT_QUESTIONS = 3
 
-MAX_EDITS = 4  # 문항당 첨삭 문장 수
+MAX_EXPRESSION_EDITS = 1  # 말만 다듬는 첨삭(EXPRESSION)은 이 개수까지만
+MAX_EDITS = 6  # 문항당 첨삭 문장 수 (자기소개 전체를 한 문항으로 받을 때도 문항마다 고르게 나오도록 여유 있게)
 MAX_MISSING_CARDS_PER_QUESTION = 1  # 문항당 누락 카드 수 (같은 요건을 여러 문항에 반복하지 않음)
 TITLE_MAX = 40  # 카드 제목 최대 글자
 FEEDBACK_MAX = 60  # 요건별 수정 방향 최대 글자
@@ -440,6 +441,35 @@ def find_sentence(target: str, sentences: list[str]) -> int | None:
     return best_i if best_ratio >= SENTENCE_MATCH_RATIO else None
 
 
+CLAUSE_MIN = 10  # 문장 일부 인용으로 인정할 최소 글자 수 (_norm 기준)
+
+
+def find_containing_sentence(target: str, sentences: list[str]) -> int | None:
+    """Gemini 가 문장의 일부(쉼표 뒤 절 등)만 인용했을 때, 그 부분이 들어 있는 원문 문장을 찾습니다."""
+    t = _norm(target)
+    if len(t) < CLAUSE_MIN:
+        return None
+    for i, s in enumerate(sentences):
+        if t in _norm(s):
+            return i
+    return None
+
+
+def find_tail_clause(target: str, sentences: list[str]) -> tuple[int | None, str]:
+    """인용이 원문 문장의 뒷부분이면 (문장 번호, 인용 앞에 있던 부분)을 돌려줍니다.
+
+    예) 원문 "A 했고, B 했습니다." / 인용 "B 했습니다." → 추천 문장 앞에 "A 했고, " 를 붙여 문장 전체를 바꿉니다.
+    """
+    frag = target.strip().rstrip(".")
+    if len(_norm(frag)) < CLAUSE_MIN:
+        return None, ""
+    for i, s in enumerate(sentences):
+        body = s.strip().rstrip(".")
+        if body.endswith(frag) and len(body) > len(frag):
+            return i, body[: len(body) - len(frag)]
+    return None, ""
+
+
 def _clip(text: str, limit: int) -> str:
     text = text.strip()
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
@@ -558,6 +588,8 @@ def build_requirement_results(
         quote = None
         if c and c.quote.strip():
             idx = find_sentence(c.quote, sentences)
+            if idx is None:
+                idx = find_containing_sentence(c.quote, sentences)
             if idx is not None:
                 quote = sentences[idx]  # 원문 그대로 돌려줌
             else:
@@ -619,6 +651,61 @@ def _invented_facts(after: str, facts: str) -> list[str]:
     return [t for t in tokens if (t[0].isdigit() or len(t) >= 2) and t.lower() not in known]
 
 
+PROJECT_NAME_MIN = 3  # 프로젝트 이름으로 볼 최소 글자 수 (_norm 기준)
+# 어느 프로젝트에나 나올 수 있는 일반 단어는 '다른 프로젝트의 기술'로 보지 않는다
+GENERIC_TECH_WORDS = {
+    "api", "apis", "rest", "restful", "db", "sql", "ui", "ux", "ai", "it", "pr", "qa", "ci", "cd",
+    "url", "http", "https", "json", "crud", "mvp", "sw", "os", "app", "web", "server", "backend", "frontend",
+}
+
+
+def _project_names(e: Experience) -> list[str]:
+    """경험 기록에서 프로젝트 이름 후보: 출처의 마지막 항목(예: '포트폴리오 › Q-Flow' → 'Q-Flow')과 내용 첫 줄."""
+    names = [e.source.split("›")[-1].strip(), e.content.strip().splitlines()[0].strip() if e.content.strip() else ""]
+    return [n for n in dict.fromkeys(names) if len(_norm(n)) >= PROJECT_NAME_MIN]
+
+
+def _wrong_project(before: str, after: str, experiences: list[Experience]) -> str | None:
+    """추천 문장에 경험 기록의 프로젝트 이름을 새로 붙였는데, 원래 문장의 기술이 그 기록에 없으면 그 이름을 돌려줍니다.
+
+    예) 원문 "Redis 분산 락으로 해결했습니다" → 추천 "Q-Flow에서 Redis 분산 락으로 해결했습니다"
+        Q-Flow 기록에 Redis 가 없으면 다른 프로젝트 일을 Q-Flow 에 붙인 것이므로 버립니다.
+    """
+    a, b = _norm(after), _norm(before)
+    # 'API'처럼 어느 기록에도 없는 일반 단어는 빼고, 다른 기록에는 있는 기술만 본다 (= 다른 프로젝트의 기술)
+    all_records = "\n".join(f"{e.source}\n{e.content}" for e in experiences).lower()
+    techs = [
+        t for t in dict.fromkeys(_FACT_TOKEN.findall(before))
+        if not t[0].isdigit() and len(t) >= 2 and t.lower() not in GENERIC_TECH_WORDS and t.lower() in all_records
+    ]
+    for e in experiences:
+        record = f"{e.source}\n{e.content}".lower()
+        for name in _project_names(e):
+            n = _norm(name)
+            if n in a and n not in b:
+                missing = [t for t in techs if t.lower() not in record]
+                if missing:
+                    return f"{name} 기록에 없음: {', '.join(missing)}"
+    return None
+
+
+REPEAT_MIN = 6  # 앞뒤 문장과 겹친다고 볼 최소 글자 수 (_norm 기준)
+
+
+def _repeats_neighbor(sentences: list[str], idx: int, after: str) -> str | None:
+    """추천 문장에 새로 들어간 말이 바로 앞뒤 문장에 이미 있으면 그 말을 돌려줍니다 (= 중복 첨삭)."""
+    a, before = _norm(after), _norm(sentences[idx])
+    for j in (idx - 1, idx + 1):
+        if not 0 <= j < len(sentences):
+            continue
+        n = _norm(sentences[j])
+        for m in difflib.SequenceMatcher(a=a, b=n, autojunk=False).get_matching_blocks():
+            piece = a[m.a : m.a + m.size]
+            if m.size >= REPEAT_MIN and piece not in before:
+                return piece
+    return None
+
+
 def build_suggestions(
     edits: list[_LLMEdit], sentences: list[str], experiences: list[Experience]
 ) -> tuple[list[Suggestion], dict[int, Suggestion], dict[int, list[Suggestion]]]:
@@ -629,9 +716,16 @@ def build_suggestions(
     replace_at: dict[int, Suggestion] = {}  # 문장 번호 → 바꾸기/삭제
     insert_after: dict[int, list[Suggestion]] = {}  # 문장 번호 → 그 뒤에 추가
 
-    for e in edits:
+    # 요건 보완·인재상 첨삭을 먼저 받고, 표현 다듬기는 뒤로 미뤄 MAX_EDITS 안에서 밀려나게 한다.
+    order = {ReasonType.SUPPLEMENT: 0, ReasonType.TALENT: 1}
+    expression_count = 0
+    for e in sorted(edits, key=lambda x: order.get(x.reason_type, 2)):
         if len(suggestions) >= MAX_EDITS:
             break
+        if e.reason_type == ReasonType.EXPRESSION:
+            if expression_count >= MAX_EXPRESSION_EDITS:
+                logger.info("표현 다듬기 첨삭은 %d개까지만: %s", MAX_EXPRESSION_EDITS, e.before[:40])
+                continue
         evidence_id = e.evidence_id.strip() or None
         evidence_source = None
         if evidence_id == ANSWER_EVIDENCE_ID:
@@ -643,6 +737,10 @@ def build_suggestions(
             evidence_id = None
 
         after = e.after.strip() or None
+        # 문항별로 나눠 보낼 때 Gemini 가 '1. ' 같은 문항 번호를 추천 문장 앞에 붙이는 경우가 있어 뗀다
+        # (Gemini 가 인용한 before 에도 번호가 붙어 올 수 있어 before 로 판단하지 않고 항상 뗀다)
+        if after:
+            after = re.sub(r"^\s*\d{1,2}[.)]\s*(?=\D)", "", after) or None
         invented = _invented_facts(after or "", facts)
         if invented:
             logger.warning("원문에 없는 기술명·수치를 넣은 첨삭 무시: %s", invented)
@@ -656,6 +754,11 @@ def build_suggestions(
         )
         if e.before.strip():
             idx = find_sentence(e.before, sentences)
+            if idx is None and after:
+                # 긴 문장의 뒤쪽 절만 인용한 경우: 앞부분을 붙여 문장 전체를 바꾸는 첨삭으로 만든다.
+                idx, head = find_tail_clause(e.before, sentences)
+                if idx is not None:
+                    after = head + after
             if idx is None or idx in replace_at:
                 logger.warning("원문에 없는 문장 첨삭 무시: %s", e.before[:40])
                 continue
@@ -664,6 +767,14 @@ def build_suggestions(
             lost = _lost_facts(sentences[idx], after or "")
             if lost:  # 다듬다가 기술명·수치를 지우면 버림 (삭제도 마찬가지)
                 logger.warning("기술명·수치를 지우는 첨삭 무시 %s: %s", lost, sentences[idx][:40])
+                continue
+            wrong = _wrong_project(sentences[idx], after or "", experiences) if after else None
+            if wrong:  # 다른 프로젝트에서 한 일을 이 프로젝트에 붙이면 사실이 달라지므로 버림
+                logger.warning("근거 기록과 맞지 않는 프로젝트를 붙인 첨삭 무시 (%s): %s", wrong, sentences[idx][:40])
+                continue
+            repeated = _repeats_neighbor(sentences, idx, after or "") if after else None
+            if repeated:  # 바로 앞뒤 문장에 있는 말을 다시 넣으면 중복이 되므로 버림
+                logger.warning("앞뒤 문장을 되풀이하는 첨삭 무시 (%s): %s", repeated, sentences[idx][:40])
                 continue
             # 글자가 같으면 줄을 이으며 어긋난 띄어쓰기를 바로잡은 Gemini 쪽 문장을 보여 줍니다.
             before = e.before.strip() if _norm(e.before) == _norm(sentences[idx]) else sentences[idx]
@@ -678,6 +789,8 @@ def build_suggestions(
         else:
             continue
         suggestions.append(s)
+        if e.reason_type == ReasonType.EXPRESSION:
+            expression_count += 1  # 검증을 통과해 실제로 들어간 것만 센다
     return suggestions, replace_at, insert_after
 
 
@@ -865,6 +978,111 @@ async def review_question(q: QuestionInput, posting: JobPosting, experiences: li
     )
 
 
+# ---------------------------------------------------------------------------
+# 문항별 첨삭: Spring 이 자기소개 전체를 한 문항으로 보내도, 문항 제목으로 나눠 따로 첨삭한 뒤 하나로 합칩니다.
+# ---------------------------------------------------------------------------
+SECTION_HEADING = re.compile(r"^\s*\d{1,2}[.)]\s*\S")  # '1. 지원 동기', '2) 협업 경험'
+SECTION_NAMES = {"성장과정", "지원동기", "직무역량", "입사후포부", "성격의장단점", "장단점", "협업경험", "문제해결경험"}
+SECTION_HEADING_MAX = 40  # 제목 줄은 짧다
+# 서명·날짜 줄 ('2026년 12월 21일 작성자: 김지원', '위 기재 사항은 사실과 다름없습니다') 은 첨삭하지 않는다
+SIGNATURE_LINE = re.compile(r"작성자\s*[:：]|^\s*\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|^\s*위의?\s*(?:모든\s*)?기재\s*사항")
+SECTION_MAX_EDITS = 3  # 문항 하나에서 보여 줄 첨삭 수
+TOTAL_MAX_EDITS = 8  # 자기소개 전체에서 보여 줄 첨삭 수
+
+
+def _is_section_heading(line: str) -> bool:
+    t = line.strip()
+    if not t or len(t) > SECTION_HEADING_MAX or re.search(r"[.!?…。][\"'”’)\]]*$", t):  # 문장으로 끝나면 제목 아님
+        return False
+    return bool(SECTION_HEADING.match(t)) or _norm(t) in SECTION_NAMES
+
+
+def split_sections(answer: str) -> list[tuple[str, str]]:
+    """'1. 지원 동기' 같은 문항 제목으로 답변을 나눕니다. 제목이 2개 미만이면 나누지 않습니다 (빈 목록)."""
+    sections: list[tuple[str, list[str]]] = []
+    lead: list[str] = []  # 첫 제목 앞에 있는 글은 첫 문항에 붙인다
+    for line in answer.splitlines():
+        if SIGNATURE_LINE.search(line):
+            continue
+        if _is_section_heading(line):
+            sections.append((line.strip(), []))
+        elif sections:
+            sections[-1][1].append(line)
+        else:
+            lead.append(line)
+    result = [(h, "\n".join(body).strip()) for h, body in sections]
+    result = [(h, b) for h, b in result if b]
+    if len(result) < 2:
+        return []
+    if "\n".join(lead).strip():
+        h, b = result[0]
+        result[0] = (h, "\n".join(lead).strip() + "\n\n" + b)
+    return result
+
+
+_VERDICT_RANK = {Verdict.MET: 0, Verdict.NEEDS_WORK: 1, Verdict.MISSING: 2}
+
+
+def merge_requirements(groups: list[list[RequirementResult]]) -> list[RequirementResult]:
+    """문항마다 따로 판정한 요건을 합칩니다. 한 문항이라도 충족했으면 충족, 아니면 보완 필요, 어디에도 없으면 누락."""
+    best: dict[tuple[RequirementKind, str], RequirementResult] = {}
+    for group in groups:
+        for r in group:
+            key = (r.kind, _norm(r.keyword))
+            if key not in best or _VERDICT_RANK[r.verdict] < _VERDICT_RANK[best[key].verdict]:
+                best[key] = r
+    return sorted(best.values(), key=_priority)
+
+
+async def review_question_by_section(
+    q: QuestionInput, posting: JobPosting, experiences: list[Experience]
+) -> QuestionFeedback:
+    """문항 제목이 여러 개면 문항마다 따로 첨삭하고(동시에), 결과를 원래 문항 하나로 합칩니다."""
+    sections = split_sections(join_wrapped_lines(q.answer))
+    if not sections:
+        return await review_question(q, posting, experiences)
+
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_QUESTIONS)
+
+    async def run(i: int, heading: str, body: str) -> QuestionFeedback:
+        sub = QuestionInput(id=f"{q.id}#{i}", question=f"{q.question} - {heading}", answer=body)
+        async with semaphore:
+            return await review_question(sub, posting, experiences)
+
+    parts = list(await asyncio.gather(*(run(i, h, b) for i, (h, b) in enumerate(sections, 1))))
+
+    suggestions: list[Suggestion] = []
+    for part in parts:  # 문항 순서대로, 문항마다 우선순위 높은 첨삭부터
+        suggestions.extend(part.suggestions[:SECTION_MAX_EDITS])
+    suggestions = suggestions[:TOTAL_MAX_EDITS]
+
+    segments: list[Segment] = []
+    revised: list[str] = []
+    for (heading, _), part in zip(sections, parts):
+        segments.append(Segment(type="keep", text=f"{heading}\n\n"))
+        segments.extend(part.segments)
+        segments.append(Segment(type="keep", text="\n\n"))
+        revised.append(f"{heading}\n\n{part.revised_answer}")
+    revised_answer = "\n\n".join(revised)
+    requirements = merge_requirements([part.requirements for part in parts])
+
+    return QuestionFeedback(
+        id=q.id,
+        question=q.question,
+        original_answer=q.answer,
+        revised_answer=revised_answer,
+        segments=segments,
+        suggestions=suggestions,
+        cards=build_cards(suggestions),
+        requirements=requirements,
+        coverage=build_coverage(requirements),
+        original_char_count=len(q.answer),
+        char_count=len(revised_answer),
+        char_limit=q.char_limit,
+        over_limit=bool(q.char_limit and len(revised_answer) > q.char_limit),
+    )
+
+
 async def generate_feedback(req: FeedbackRequest) -> FeedbackResponse:
     """모든 문항을 첨삭하고(최대 MAX_CONCURRENT_QUESTIONS 개 동시), 자소서 전체 결과를 종합합니다.
 
@@ -874,7 +1092,7 @@ async def generate_feedback(req: FeedbackRequest) -> FeedbackResponse:
 
     async def run(q: QuestionInput) -> QuestionFeedback:
         async with semaphore:
-            return await review_question(q, req.posting, req.experiences)
+            return await review_question_by_section(q, req.posting, req.experiences)
 
     results = list(await asyncio.gather(*(run(q) for q in req.questions)))
     overall = aggregate_results(req.posting, results)

@@ -21,6 +21,8 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
 
+from core.metrics import GEMINI_CALL_SECONDS, GEMINI_CALLS, GEMINI_GENERATE, GEMINI_IN_FLIGHT
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -95,6 +97,16 @@ def generate(
     API 키가 여러 개면 요청마다 시작 키를 번갈아 고르고, 다시 시도할 때마다 다음 키를 쓴다.
     한도 초과(429)는 키마다 따로이므로 다른 키가 남아 있으면 기다리지 않고 바로 그 키로 보낸다.
     """
+    try:
+        response = _generate(contents, config, attempts=attempts, timeout=timeout)
+    except Exception:
+        GEMINI_GENERATE.labels("failed").inc()
+        raise
+    GEMINI_GENERATE.labels("ok").inc()
+    return response
+
+
+def _generate(contents, config, *, attempts: int, timeout: float) -> types.GenerateContentResponse:
     clients = get_clients()
     turn = _next_turn()
     config = config or types.GenerateContentConfig()
@@ -167,15 +179,31 @@ async def generate_parsed(
 def _call(client, model, contents, config, deadline) -> types.GenerateContentResponse:
     remaining = deadline - time.monotonic() - MIN_CALL_TIMEOUT
     if not _slots.acquire(timeout=max(remaining, 0)):
+        GEMINI_CALLS.labels(model, "busy").inc()
         raise GeminiBusy("AI 요청이 많아요. 잠시 뒤 다시 시도해 주세요.")
+    GEMINI_IN_FLIGHT.inc()
+    start = time.perf_counter()
+    result = "error"
     try:
         seconds = max(min(CALL_TIMEOUT, deadline - time.monotonic()), MIN_CALL_TIMEOUT)
-        return client.models.generate_content(
+        response = client.models.generate_content(
             model=model,
             contents=contents,
             config=config.model_copy(
                 update={"http_options": types.HttpOptions(timeout=int(seconds * 1000))}
             ),
         )
+        result = "ok"
+        return response
+    except errors.APIError as error:
+        result = f"http_{error.code}"
+        raise
+    except CONNECTION_ERRORS:
+        result = "no_response"
+        raise
     finally:
+        # 지표: 모델별 결과 · 걸린 시간 · 동시에 기다리는 수 (Grafana '서버 상태')
+        GEMINI_CALLS.labels(model, result).inc()
+        GEMINI_CALL_SECONDS.labels(model).observe(time.perf_counter() - start)
+        GEMINI_IN_FLIGHT.dec()
         _slots.release()
