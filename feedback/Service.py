@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core import gemini
+from core.metrics import FEEDBACK_DROPPED, FEEDBACK_EDITS
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "feedback.txt"
@@ -538,6 +539,18 @@ def find_keyword_sentence(keyword: str, sentences: list[str]) -> str | None:
     return next((s for s in sentences if any(_rule_in_sentence(r, s) for r in rules)), None)
 
 
+def find_head_word_sentence(keyword: str, sentences: list[str]) -> str | None:
+    """'REST API'처럼 영어 단어 여러 개로 된 요건에서 마지막 단어(API)가 있는 첫 원문 문장.
+
+    요건 전체는 안 보여도 핵심 단어가 있으면 '누락'이 아니라 '보완 필요'로 본다 (판정이 실행마다 흔들리지 않게).
+    """
+    words = keyword.split()
+    if len(words) < 2 or not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9.+#-]*", w) for w in words):
+        return None
+    head = re.compile(rf"(?<![A-Za-z]){re.escape(words[-1])}(?![A-Za-z])", re.IGNORECASE)
+    return next((s for s in sentences if head.search(s)), None)
+
+
 def keyword_in_text(keyword: str, text: str) -> bool:
     return find_keyword_sentence(keyword, split_sentences(text)) is not None
 
@@ -594,7 +607,7 @@ def build_requirement_results(
                 quote = sentences[idx]  # 원문 그대로 돌려줌
             else:
                 logger.warning("원문에 없는 인용 무시 (%s): %s", kw, c.quote[:40])
-        keyword_sentence = find_keyword_sentence(kw, sentences)
+        keyword_sentence = find_keyword_sentence(kw, sentences) or find_head_word_sentence(kw, sentences)
 
         # 서버 검증
         # - 근거 문장도 규칙에 맞는 문장도 없는데 충족·보완 → 누락 (지어낸 판정)
@@ -706,6 +719,48 @@ def _repeats_neighbor(sentences: list[str], idx: int, after: str) -> str | None:
     return None
 
 
+# '처음 팀 프로젝트'처럼 원문이 이름을 밝히지 않은 경험에는 Gemini 가 짐작한 프로젝트 이름을 붙이지 못하게 한다
+UNNAMED_EXPERIENCE = re.compile(r"처음|초기|첫")
+
+
+def _names_unnamed(before: str, after: str, experiences: list[Experience]) -> str | None:
+    """이름 없는 경험('처음·초기·첫') 문장에 프로젝트 이름을 새로 붙였으면 그 이름을 돌려줍니다."""
+    if not UNNAMED_EXPERIENCE.search(before):
+        return None
+    a, b = _norm(after), _norm(before)
+    for e in experiences:
+        for name in _project_names(e):
+            n = _norm(name)
+            if n in a and n not in b:
+                return name
+    return None
+
+
+HEDGE_WORDS = ("거의", "조금", "약간", "대부분", "일부", "종종", "가끔")  # 빠지면 사실이 과장됨
+LESSON_WORDS = ("배웠", "느꼈", "깨달")  # 빠지면 '무엇을 배웠는지'가 사라짐
+KEEP_MIN = 0.5  # 원문 단어 중 추천 문장에 남아야 하는 비율
+_STEM_STOP = {"있습", "했습", "합니", "됩니", "니다", "그리", "또한", "이처", "통해", "위해", "하고", "하며", "에서", "으로", "경험", "프로"}
+
+
+def _stems(text: str) -> set[str]:
+    """한글 단어의 앞 두 글자 (조사·어미가 달라져도 같은 단어로 보기 위해)."""
+    return {w[:2] for w in re.findall(r"[가-힣]{2,}", text)} - _STEM_STOP
+
+
+def _lost_meaning(before: str, after: str) -> str | None:
+    """추천 문장이 원문 내용을 빠뜨리거나 배운 점을 지어냈으면 그 내용을 돌려줍니다. (정도 표현 · 배운 점 · 원문 단어 절반 이상)"""
+    lost = [w for w in (*HEDGE_WORDS, *LESSON_WORDS) if w in before and w not in after]
+    if lost:
+        return ", ".join(lost)
+    added = [w for w in LESSON_WORDS if w in after and w not in before]
+    if added:  # 원문에 없는 '배운 점'을 지어내 덧붙임
+        return "원문에 없는 배운 점: " + ", ".join(added)
+    b, a = _stems(before), _stems(after)
+    if b and len(b & a) / len(b) < KEEP_MIN:
+        return f"원문 단어 {len(b - a)}/{len(b)}개 빠짐"
+    return None
+
+
 def build_suggestions(
     edits: list[_LLMEdit], sentences: list[str], experiences: list[Experience]
 ) -> tuple[list[Suggestion], dict[int, Suggestion], dict[int, list[Suggestion]]]:
@@ -719,12 +774,14 @@ def build_suggestions(
     # 요건 보완·인재상 첨삭을 먼저 받고, 표현 다듬기는 뒤로 미뤄 MAX_EDITS 안에서 밀려나게 한다.
     order = {ReasonType.SUPPLEMENT: 0, ReasonType.TALENT: 1}
     expression_count = 0
+    FEEDBACK_EDITS.labels("candidate").inc(len(edits))
     for e in sorted(edits, key=lambda x: order.get(x.reason_type, 2)):
         if len(suggestions) >= MAX_EDITS:
             break
         if e.reason_type == ReasonType.EXPRESSION:
             if expression_count >= MAX_EXPRESSION_EDITS:
                 logger.info("표현 다듬기 첨삭은 %d개까지만: %s", MAX_EXPRESSION_EDITS, e.before[:40])
+                FEEDBACK_DROPPED.labels("expression_limit").inc()
                 continue
         evidence_id = e.evidence_id.strip() or None
         evidence_source = None
@@ -744,6 +801,7 @@ def build_suggestions(
         invented = _invented_facts(after or "", facts)
         if invented:
             logger.warning("원문에 없는 기술명·수치를 넣은 첨삭 무시: %s", invented)
+            FEEDBACK_DROPPED.labels("invented_fact").inc()
             continue
         common = dict(
             reason_type=e.reason_type,
@@ -761,20 +819,35 @@ def build_suggestions(
                     after = head + after
             if idx is None or idx in replace_at:
                 logger.warning("원문에 없는 문장 첨삭 무시: %s", e.before[:40])
+                FEEDBACK_DROPPED.labels("sentence_not_found").inc()
                 continue
             if _norm(after or "") == _norm(sentences[idx]):  # 띄어쓰기만 바꾼 첨삭
+                FEEDBACK_DROPPED.labels("no_change").inc()
                 continue
             lost = _lost_facts(sentences[idx], after or "")
             if lost:  # 다듬다가 기술명·수치를 지우면 버림 (삭제도 마찬가지)
                 logger.warning("기술명·수치를 지우는 첨삭 무시 %s: %s", lost, sentences[idx][:40])
+                FEEDBACK_DROPPED.labels("lost_fact").inc()
+                continue
+            unnamed = _names_unnamed(sentences[idx], after, experiences) if after else None
+            if unnamed:  # '처음 팀 프로젝트'를 특정 프로젝트로 바꾸면 사실이 달라지므로 버림
+                logger.warning("이름 없는 경험에 프로젝트 이름을 붙인 첨삭 무시 (%s): %s", unnamed, sentences[idx][:40])
+                FEEDBACK_DROPPED.labels("unnamed_project").inc()
+                continue
+            meaning = _lost_meaning(sentences[idx], after) if after else None
+            if meaning:  # 다듬다가 원문 내용을 빠뜨리면 버림
+                logger.warning("원문 내용을 빠뜨린 첨삭 무시 (%s): %s", meaning, sentences[idx][:40])
+                FEEDBACK_DROPPED.labels("lost_meaning").inc()
                 continue
             wrong = _wrong_project(sentences[idx], after or "", experiences) if after else None
             if wrong:  # 다른 프로젝트에서 한 일을 이 프로젝트에 붙이면 사실이 달라지므로 버림
                 logger.warning("근거 기록과 맞지 않는 프로젝트를 붙인 첨삭 무시 (%s): %s", wrong, sentences[idx][:40])
+                FEEDBACK_DROPPED.labels("wrong_project").inc()
                 continue
             repeated = _repeats_neighbor(sentences, idx, after or "") if after else None
             if repeated:  # 바로 앞뒤 문장에 있는 말을 다시 넣으면 중복이 되므로 버림
                 logger.warning("앞뒤 문장을 되풀이하는 첨삭 무시 (%s): %s", repeated, sentences[idx][:40])
+                FEEDBACK_DROPPED.labels("repeats_neighbor").inc()
                 continue
             # 글자가 같으면 줄을 이으며 어긋난 띄어쓰기를 바로잡은 Gemini 쪽 문장을 보여 줍니다.
             before = e.before.strip() if _norm(e.before) == _norm(sentences[idx]) else sentences[idx]
@@ -789,6 +862,7 @@ def build_suggestions(
         else:
             continue
         suggestions.append(s)
+        FEEDBACK_EDITS.labels("kept").inc()
         if e.reason_type == ReasonType.EXPRESSION:
             expression_count += 1  # 검증을 통과해 실제로 들어간 것만 센다
     return suggestions, replace_at, insert_after

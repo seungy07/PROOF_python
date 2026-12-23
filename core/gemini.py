@@ -37,7 +37,7 @@ RETRYABLE_CODES = {429, 500, 503, 504}
 CONNECTION_ERRORS = (httpx.TransportError, httpx2.TransportError)
 
 ATTEMPTS_PER_MODEL = 3
-MAX_CONCURRENT_CALLS = 6  # 서버 전체에서 동시에 보내는 Gemini 요청 수
+MAX_CONCURRENT_CALLS = 3  # 서버 전체에서 동시에 보내는 Gemini 요청 수 (많으면 한도 초과 429에 쉽게 걸린다)
 TOTAL_TIMEOUT = 90  # 대기와 재시도를 합친 최대 시간(초). Spring의 응답 대기 120초보다 짧아야 한다.
 CALL_TIMEOUT = 40  # 요청 한 번의 최대 시간(초)
 MIN_CALL_TIMEOUT = 10  # Gemini가 허용하는 가장 짧은 제한 시간(초)
@@ -83,6 +83,17 @@ def get_models() -> list[str]:
     fallback = os.getenv("GEMINI_FALLBACK_MODELS") or DEFAULT_FALLBACK_MODELS
     names = [os.getenv("GEMINI_MODEL") or DEFAULT_MODEL, *fallback.split(",")]
     return list(dict.fromkeys(name.strip() for name in names if name.strip()))
+
+
+# 429 응답에 들어 있는 '몇 초 뒤 다시 시도' 값(retryDelay). 없으면 None.
+def _retry_delay(error: errors.APIError) -> float | None:
+    try:
+        for detail in (error.details or {}).get("error", {}).get("details", []):
+            if detail.get("@type", "").endswith("RetryInfo"):
+                return float(str(detail.get("retryDelay", "")).rstrip("s"))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return None
 
 
 def generate(
@@ -136,6 +147,9 @@ def _generate(contents, config, *, attempts: int, timeout: float) -> types.Gener
             if attempt < attempts:
                 # 동시에 실패한 요청이 한꺼번에 다시 몰리지 않게 대기 시간을 조금씩 다르게 한다.
                 wait = 2**attempt + random.uniform(0, 1)
+                # 한도 초과면 Gemini가 알려 준 시간만큼 기다렸다가 같은 모델로 다시 보낸다
+                if isinstance(last_error, errors.APIError) and last_error.code == 429:
+                    wait = max(wait, (_retry_delay(last_error) or 0) + random.uniform(0, 1))
                 if time.monotonic() + wait + MIN_CALL_TIMEOUT > deadline:
                     break
                 time.sleep(wait)
