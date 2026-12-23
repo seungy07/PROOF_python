@@ -27,6 +27,14 @@ GEMINI_GENERATE = Counter(
     ["result"],
 )
 
+# ---- 자소서 첨삭 ----
+FEEDBACK_EDITS = Counter(
+    "proof_feedback_edits_total",
+    "Gemini가 낸 첨삭 후보(candidate)와 서버 검증을 통과한 첨삭(kept) 수",
+    ["stage"],
+)
+FEEDBACK_DROPPED = Counter("proof_feedback_dropped_total", "서버 검증에서 버린 첨삭 수 (버린 이유별)", ["reason"])
+
 # ---- API ----
 HTTP_REQUESTS = Counter("proof_http_requests_total", "Python API 요청 수", ["method", "path", "status"])
 HTTP_SECONDS = Histogram(

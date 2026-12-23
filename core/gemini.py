@@ -30,15 +30,16 @@ logger = logging.getLogger(__name__)
 Parsed = TypeVar("Parsed", bound=BaseModel)
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODELS = "gemini-3.1-flash-lite,gemini-3.5-flash"
+DEFAULT_FALLBACK_MODELS = "gemini-3.5-flash,gemini-3.1-flash-lite"
 
 # 잠시 뒤 다시 시도하면 해결될 수 있는 오류 (한도 초과, 서버 오류 · 혼잡 · 시간 초과)
 RETRYABLE_CODES = {429, 500, 503, 504}
 CONNECTION_ERRORS = (httpx.TransportError, httpx2.TransportError)
 
 ATTEMPTS_PER_MODEL = 3
-MAX_CONCURRENT_CALLS = 6  # 서버 전체에서 동시에 보내는 Gemini 요청 수
+MAX_CONCURRENT_CALLS = 3  # 서버 전체에서 동시에 보내는 Gemini 요청 수 (많으면 한도 초과 429에 쉽게 걸린다)
 TOTAL_TIMEOUT = 90  # 대기와 재시도를 합친 최대 시간(초). Spring의 응답 대기 120초보다 짧아야 한다.
+MAX_RATE_LIMIT_WAIT = 20  # 한도 초과(429) 때 같은 모델을 기다려 주는 최대 시간(초). 넘으면 다음 모델로 간다.
 CALL_TIMEOUT = 40  # 요청 한 번의 최대 시간(초)
 MIN_CALL_TIMEOUT = 10  # Gemini가 허용하는 가장 짧은 제한 시간(초)
 
@@ -85,6 +86,17 @@ def get_models() -> list[str]:
     return list(dict.fromkeys(name.strip() for name in names if name.strip()))
 
 
+# 429 응답에 들어 있는 '몇 초 뒤 다시 시도' 값(retryDelay). 없으면 None.
+def _retry_delay(error: errors.APIError) -> float | None:
+    try:
+        for detail in (error.details or {}).get("error", {}).get("details", []):
+            if detail.get("@type", "").endswith("RetryInfo"):
+                return float(str(detail.get("retryDelay", "")).rstrip("s"))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
 def generate(
     contents,
     config: types.GenerateContentConfig | None = None,
@@ -114,6 +126,7 @@ def _generate(contents, config, *, attempts: int, timeout: float) -> types.Gener
     last_error: Exception | None = None
 
     for model in get_models():
+        waited = 0.0
         for attempt in range(1, attempts + 1):
             key_index = (turn + attempt - 1) % len(clients)
             try:
@@ -136,6 +149,12 @@ def _generate(contents, config, *, attempts: int, timeout: float) -> types.Gener
             if attempt < attempts:
                 # 동시에 실패한 요청이 한꺼번에 다시 몰리지 않게 대기 시간을 조금씩 다르게 한다.
                 wait = 2**attempt + random.uniform(0, 1)
+                # 한도 초과면 Gemini가 알려 준 시간만큼 기다렸다가 같은 모델로 다시 보낸다
+                if isinstance(last_error, errors.APIError) and last_error.code == 429:
+                    wait = max(wait, (_retry_delay(last_error) or 0) + random.uniform(0, 1))
+                    if waited + wait > MAX_RATE_LIMIT_WAIT + 1:
+                        break
+                    waited += wait
                 if time.monotonic() + wait + MIN_CALL_TIMEOUT > deadline:
                     break
                 time.sleep(wait)
