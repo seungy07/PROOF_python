@@ -759,7 +759,7 @@ def _stems(text: str) -> set[str]:
     return {w[:2] for w in re.findall(r"[가-힣]{2,}", text)} - _STEM_STOP
 
 
-def _lost_meaning(before: str, after: str) -> str | None:
+def _lost_meaning(before: str, after: str, from_record: bool = False) -> str | None:
     """추천 문장이 원문 내용을 빠뜨리거나 배운 점을 지어냈으면 그 내용을 돌려줍니다. (정도 표현 · 배운 점 · 원문 단어 절반 이상)"""
     lost = [w for w in (*HEDGE_WORDS, *LESSON_WORDS) if w in before and w not in after]
     if lost:
@@ -768,6 +768,9 @@ def _lost_meaning(before: str, after: str) -> str | None:
     if added:  # 원문에 없는 '배운 점'을 지어내 덧붙임
         return "원문에 없는 배운 점: " + ", ".join(added)
     b, a = _stems(before), _stems(after)
+    # 경험 기록의 사실로 구체화한 문장은 단어가 많이 바뀌므로, 원문 단어가 하나라도 남아 있으면 통과시킨다
+    if from_record and b & a:
+        return None
     if b and len(b & a) / len(b) < KEEP_MIN:
         return f"원문 단어 {len(b - a)}/{len(b)}개 빠짐"
     return None
@@ -860,7 +863,9 @@ def build_suggestions(
                 logger.warning("이름 없는 경험에 프로젝트 이름을 붙인 첨삭 무시 (%s): %s", unnamed, sentences[idx][:40])
                 _reject(rejected, e, "unnamed_project")
                 continue
-            meaning = _lost_meaning(sentences[idx], after) if after else None
+            # 지어낸 사실은 위에서 이미 버렸으므로, 원문 전체에 없는 기술명·수치는 경험 기록에서 온 것이다
+            from_record = bool(_invented_facts(after or "", " ".join(sentences)))
+            meaning = _lost_meaning(sentences[idx], after, from_record) if after else None
             if meaning:  # 다듬다가 원문 내용을 빠뜨리면 버림
                 logger.warning("원문 내용을 빠뜨린 첨삭 무시 (%s): %s", meaning, sentences[idx][:40])
                 _reject(rejected, e, "lost_meaning")
