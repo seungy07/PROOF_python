@@ -81,7 +81,8 @@ def get_user_vector(conn, version_ids: list[int]):
     return row[0]
 
 
-def find_postings(conn, vector, limit: int) -> list[tuple]:
+# 신입이면 경력만 뽑는 공고를 뺀다. 경력자는 신입 공고에도 지원할 수 있어 거르지 않는다.
+def find_postings(conn, vector, limit: int, newcomer: bool) -> list[tuple]:
     conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
     return conn.execute(
         """
@@ -90,10 +91,11 @@ def find_postings(conn, vector, limit: int) -> list[tuple]:
         WHERE status = 'OPEN'
           AND embedding IS NOT NULL
           AND (close_at IS NULL OR close_at > now() AT TIME ZONE 'Asia/Seoul')
+          AND NOT (%s AND career_level IS NOT DISTINCT FROM '경력')
         ORDER BY embedding <=> %s
         LIMIT %s
         """,
-        (vector, vector, limit),
+        (vector, newcomer, vector, limit),
     ).fetchall()
 
 
@@ -136,6 +138,14 @@ def find_posting_chunks(
     if not requirements:
         return []
     return find_chunks(conn, [row[0] for row in requirements], version_ids)
+
+
+# 총 경력이 적혀 있을 만한 문단을 찾는다.
+def find_career_chunks(conn, version_ids: list[int]) -> list[tuple]:
+    return conn.execute(
+        "SELECT id, content FROM chunks WHERE version_id = ANY(%s) AND content ~ '경력|신입' ORDER BY id",
+        (version_ids,),
+    ).fetchall()
 
 
 # 근거 문단이 어느 자료 버전에서 나왔는지 청크 ID별로 찾는다.

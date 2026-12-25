@@ -13,11 +13,12 @@ from rag.Exceptions import (
     PostingUnavailable,
     RecommendationFailed,
 )
-from rag.utils import analyze_posting
+from rag.utils import analyze_posting, find_career, is_career_mismatch
 from rag.Repository import (
     check_match_versions,
     check_posting_version,
     check_versions,
+    find_career_chunks,
     find_posting_chunks,
     find_postings,
     find_saved_analysis,
@@ -39,6 +40,8 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 # 추천 후보 공고를 동시에 판정할 최대 Gemini 요청 수
 JUDGE_WORKERS = 5
+# 경력이 안 맞는 공고를 빼고도 5개를 채우도록 넉넉히 뽑는 후보 수
+CANDIDATE_LIMIT = 50
 
 
 #=================================
@@ -47,7 +50,18 @@ def recommend_postings(version_ids: list[int]) -> dict: # 숫자형 list가 매�
         register_vector(conn)                           # pg 제어함수에 DB정보 주입
         user_id = check_versions(conn, version_ids)     # 유저 체크
         vector = get_user_vector(conn, version_ids)     # 해당 유저 벡터 get
-        postings = find_postings(conn, vector, limit=5) # 얻은 벡터로 5개 공고 찾기 
+        career = find_career(find_career_chunks(conn, version_ids))
+        newcomer = career is not None and career[0] == 0
+
+        # 얻은 벡터로 가까운 공고부터 보면서, 필수 경력이 안 맞는 공고를 빼고 5개를 고른다.
+        postings = []
+        for posting in find_postings(conn, vector, limit=CANDIDATE_LIMIT, newcomer=newcomer):
+            requirements = get_requirements(conn, posting[0], posting[1])
+            if any(kind == "REQUIRED" and is_career_mismatch(content, career) for _, kind, content in requirements):
+                continue
+            postings.append(posting)
+            if len(postings) == 5:
+                break
 
         # 이미 같은 자료로 분석한 공고는 저장된 결과를 그대로 사용한다.
         saved_ids = {  # 유저id, 공고 ID, 공고 버전Id, 사용자 목록id들을 함수에 넣어서 저장된 분석 결과를 찾고 딕셔너리에 넣음
@@ -75,7 +89,7 @@ def recommend_postings(version_ids: list[int]) -> dict: # 숫자형 list가 매�
     def judge(item: tuple) -> tuple[tuple | None, Exception | None]:  # 반환값을 [결과, 에러]로 줌
         posting, requirements, chunks = item # 언패킹 item값을 3개에 변수에 담음 
         try:
-            return analyze_posting(requirements, chunks), None      #청크와 요건 분석   즉, 결과, 에러 정보 반환
+            return analyze_posting(requirements, chunks, career), None      #청크와 요건 분석   즉, 결과, 에러 정보 반환
         except Exception as error:                                  #에러는  해당 공고 로그 남김
             logger.exception(
                 "요건 판정 실패: recommendation_id=%s, posting_id=%s",
@@ -162,13 +176,15 @@ def compare_posting(
         if not chunks:
             raise InvalidVersions("선택한 자료에서 검색할 문단을 찾지 못했어요.")
 
+        career_chunks = find_career_chunks(conn, version_ids)
+        career = find_career(career_chunks)
         chunk_versions = get_chunk_versions(
-            conn, [chunk_id for chunk_id, _ in chunks]
+            conn, [chunk_id for chunk_id, _ in chunks + career_chunks]
         )
 
     # Gemini 요청은 DB 조회를 마친 뒤 실행한다.
     try:
-        rows, matched, evaluated, match_rate = analyze_posting(requirements, chunks)
+        rows, matched, evaluated, match_rate = analyze_posting(requirements, chunks, career)
     except Exception as error:
         logger.exception("직접 비교 판정 실패: posting_id=%s", posting_id)
         raise RecommendationFailed("공고를 분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.") from error
