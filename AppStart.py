@@ -53,7 +53,7 @@ app.include_router(feedback_router)  # POST /feedback  자기소개서 피드백
 app.include_router(rag_router)  # POST /rag/recommendations  공고 추천
 app.include_router(ocr_router)  # POST /ocr/business-registration · /ocr/posting  사업자등록증 · 공고 파일 읽기
 app.include_router(experience_router)  # POST /experience/extract  자료를 경험별로 정리
-app.include_router(interview_router)  # POST /interview/questions · /grade · /feedback  AI 모의 면접
+app.include_router(interview_router)  # POST /interview/questions · /grade · /feedback · /speech · /transcription  AI 모의 면접
 
 app.include_router(chatbot_router)  # POST /chat  이용 안내 챗봇   ← 추가
 

@@ -75,6 +75,21 @@ def load_technologies() -> list[str]:
     return [row[0] for row in rows]
 
 
+# 받아쓰기에 알려 줄 영문 용어 (예: ConfigurationProperties, LPUSH).
+# 'LTRIM 0 99' 같은 구절을 넣으면 말하지 않은 정답까지 적히므로 띄어쓰기가 없는 한 단어만 쓴다.
+def load_terms() -> list[str]:
+    with psycopg.connect(DATABASE_URL) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT DISTINCT point
+            FROM interview_questions, jsonb_array_elements_text(key_points) AS point
+            WHERE {ASKABLE} AND point ~ '^[@A-Za-z][A-Za-z0-9.+#_/@-]{{3,39}}$'
+            ORDER BY point
+            """
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
 # 한 기술의 질문을 자료 문장과 가까운 순서로 가져온다.
 def find_questions(technology: str, vector) -> list[dict]:
     with psycopg.connect(DATABASE_URL) as conn:
