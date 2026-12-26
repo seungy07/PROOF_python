@@ -75,8 +75,11 @@ class Action(str, Enum):
     MY_BOOKMARKS = "MY_BOOKMARKS"  # 관심 공고 목록
     BOOKMARK_ADD = "BOOKMARK_ADD"  # 관심 공고 저장 (Spring 이 확인 버튼을 먼저 띄움)
     BOOKMARK_DELETE = "BOOKMARK_DELETE"  # 관심 공고에서 빼기 (위와 같음)
+    CLOSING_POSTINGS = "CLOSING_POSTINGS"  # 마감이 가까운 공고
+    CLOSING_BOOKMARKS = "CLOSING_BOOKMARKS"  # 관심 공고 중 마감이 가까운 공고
     MY_POSTINGS = "MY_POSTINGS"  # (기업) 우리 회사 공고 목록
     POSTING_APPLICANTS = "POSTING_APPLICANTS"  # (기업) 우리 회사 공고의 지원자 목록
+    NEW_APPLICANTS = "NEW_APPLICANTS"  # (기업) 새 지원자가 있는 공고
 
 
 # 회원 종류별로 고를 수 있는 작업 (값은 프롬프트에 넣는 설명)
@@ -87,10 +90,13 @@ ACTIONS: dict[UserRole, dict[Action, str]] = {
         Action.MY_BOOKMARKS: "내가 저장한 관심 공고 보기. 예: \"관심 공고 보여 줘\"",
         Action.BOOKMARK_ADD: "공고를 관심 공고로 저장하기. 예: \"넥스트소프트 결제 서버 공고 관심 등록해 줘\", \"이 공고 저장해 줘\"",
         Action.BOOKMARK_DELETE: "관심 공고에서 빼기. 예: \"지오매틱스 공고 관심에서 빼 줘\", \"관심 해제해 줘\"",
+        Action.CLOSING_POSTINGS: "게시 중인 공고를 마감이 가까운 순으로 보기. 예: \"마감 임박 공고 알려 줘\", \"곧 마감되는 백엔드 공고 있어?\"",
+        Action.CLOSING_BOOKMARKS: "내 관심 공고를 마감이 가까운 순으로 보기. 예: \"관심 공고 중에 곧 마감되는 거 있어?\"",
     },
     UserRole.COMPANY: {
         Action.MY_POSTINGS: "우리 회사가 올린 공고 보기. 예: \"우리 회사 공고 보여 줘\", \"마감된 공고 보여 줘\"",
         Action.POSTING_APPLICANTS: "우리 회사 공고의 지원자 보기. 예: \"백엔드 공고 지원자 보여 줘\", \"이 공고 지원자 몇 명이야?\"",
+        Action.NEW_APPLICANTS: "아직 검토하지 않은 새 지원자가 있는 공고 보기. 예: \"새 지원자 있어?\", \"새로 지원한 사람 보여 줘\"",
     },
 }
 
@@ -99,11 +105,20 @@ POSTING_ACTIONS = {
     Action.SEARCH_POSTINGS,
     Action.BOOKMARK_ADD,
     Action.BOOKMARK_DELETE,
+    Action.CLOSING_POSTINGS,
+    Action.CLOSING_BOOKMARKS,
     Action.MY_POSTINGS,
     Action.POSTING_APPLICANTS,
+    Action.NEW_APPLICANTS,
 }
 # 검색어에 섞이면 공고를 못 찾게 하는 말
 KEYWORD_FILLERS = {"공고", "채용", "채용공고"}
+# 작업 이름과 같은 말이라 그 작업에서만 빼는 말 (기업은 "마감"으로 공고를 찾으므로 공통으로 빼지 않음)
+ACTION_FILLERS = {
+    Action.CLOSING_POSTINGS: {"마감", "임박"},
+    Action.CLOSING_BOOKMARKS: {"마감", "임박", "관심"},
+    Action.NEW_APPLICANTS: {"새", "신규", "지원자"},
+}
 
 # DB postings.job_category 값과 같아야 함
 JOB_CATEGORIES = ("백엔드", "프론트엔드", "데이터", "AI")
@@ -250,7 +265,8 @@ def pick_action(role: UserRole, result: _LLMChat) -> ChatAction | None:
     if action not in POSTING_ACTIONS:
         return ChatAction(name=action, args=ActionArgs())  # 공고를 찾지 않는 작업은 조건을 쓰지 않음
 
-    keyword = " ".join(w for w in result.keyword.split() if w not in KEYWORD_FILLERS)[:MAX_KEYWORD]
+    fillers = KEYWORD_FILLERS | ACTION_FILLERS.get(action, set())
+    keyword = " ".join(w for w in result.keyword.split() if w not in fillers)[:MAX_KEYWORD]
     job_category = result.job_category.strip()
     career_level = result.career_level.strip()
     if job_category not in JOB_CATEGORIES:

@@ -41,11 +41,11 @@
 - menus: 답변에 직접 나온 메뉴만 최대 2개. 아래 목록의 값만 써. 없으면 빈 목록.
 {menu_list}
 - action: 고른 작업의 영어 이름. 작업이 없으면 빈 문자열.
-- keyword, job_category, career_level: SEARCH_POSTINGS, BOOKMARK_ADD, BOOKMARK_DELETE, MY_POSTINGS, POSTING_APPLICANTS일 때만 채우고, 사용자가 말하지 않은 것은 빈 문자열.
+- keyword, job_category, career_level: 공고를 찾는 작업(MY_APPLICATIONS와 MY_BOOKMARKS를 뺀 나머지)일 때만 채우고, 사용자가 말하지 않은 것은 빈 문자열.
   - keyword: "공고", "채용"과 아래 두 항목에 넣은 말은 빼. 공고 번호는 쓰지 마.
-    - SEARCH_POSTINGS: 회사명, 지역, 기술 이름처럼 검색할 낱말 하나.
+    - SEARCH_POSTINGS, CLOSING_POSTINGS, CLOSING_BOOKMARKS: 회사명, 지역, 기술 이름처럼 검색할 낱말 하나.
     - BOOKMARK_ADD, BOOKMARK_DELETE: 회사명을 먼저 쓰고, 공고 제목을 말했으면 띄어서 이어 써. 예: "넥스트소프트 결제 서버"
-    - MY_POSTINGS, POSTING_APPLICANTS: 공고 제목에 들어갈 낱말만. "우리 회사"와 자기 회사명, 지원자 이름은 빼. 공고 상태를 말했으면 "게시 중", "임시 저장", "마감", "비공개" 중 하나로 써.
+    - MY_POSTINGS, POSTING_APPLICANTS, NEW_APPLICANTS: 공고 제목에 들어갈 낱말만. "우리 회사"와 자기 회사명, 지원자 이름은 빼. 공고 상태를 말했으면 "게시 중", "임시 저장", "마감", "비공개" 중 하나로 써.
   - "이 공고", "지금 보는 공고"라고 하면 세 항목을 모두 비워. 서버가 보고 있는 화면에서 찾아.
   - "빼 줘", "그거 저장해 줘"처럼 대상을 생략했는데 이전 대화에 말한 공고가 있으면, 그 공고의 회사명과 제목을 keyword에 써.
   - job_category: {job_categories} 중 하나
