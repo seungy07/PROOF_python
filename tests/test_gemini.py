@@ -88,6 +88,16 @@ def test_limits_each_call_time_and_keeps_config(fake):
     assert config.http_options is None
 
 
+def test_uses_given_models_and_keeps_api_version(fake):
+    fake.answer = lambda model, number: api_error(503) if model == "voice" else "ok"
+    options = gemini.types.HttpOptions(api_version="v1beta")
+    config = gemini.types.GenerateContentConfig(http_options=options)
+    assert gemini.generate("질문", config, models=["voice", "backup"]) == "ok"
+    assert fake.calls == ["voice"] * 3 + ["backup"]
+    assert fake.configs[0].http_options.api_version == "v1beta"
+    assert fake.configs[0].http_options.timeout == gemini.CALL_TIMEOUT * 1000
+
+
 def test_limits_concurrent_calls(fake):
     lock = threading.Lock()
     running = peak = 0

@@ -19,6 +19,7 @@ from feedback.Service import get_settings
 from rag.Controller import router as rag_router
 from ocr.Controller import router as ocr_router
 from experience.Controller import router as experience_router
+from interview.Controller import router as interview_router
 
 # Gemini 재시도·모델 전환 로그가 콘솔에 보이도록 설정
 logging.basicConfig(level=logging.INFO, format="%(levelname)s [%(name)s] %(message)s")
@@ -52,6 +53,7 @@ app.include_router(feedback_router)  # POST /feedback  자기소개서 피드백
 app.include_router(rag_router)  # POST /rag/recommendations  공고 추천
 app.include_router(ocr_router)  # POST /ocr/business-registration · /ocr/posting  사업자등록증 · 공고 파일 읽기
 app.include_router(experience_router)  # POST /experience/extract  자료를 경험별로 정리
+app.include_router(interview_router)  # POST /interview/questions · /grade · /feedback · /speech · /transcription  AI 모의 면접
 
 app.include_router(chatbot_router)  # POST /chat  이용 안내 챗봇   ← 추가
 

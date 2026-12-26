@@ -101,16 +101,19 @@ def generate(
     contents,
     config: types.GenerateContentConfig | None = None,
     *,
+    models: list[str] | None = None,
     attempts: int = ATTEMPTS_PER_MODEL,
     timeout: float = TOTAL_TIMEOUT,
 ) -> types.GenerateContentResponse:
     """Gemini 답을 돌려준다. 일시 오류는 다시 시도하고, 계속 실패하면 다음 모델로 넘어간다.
 
+    음성처럼 전용 모델이 필요하면 models에 쓸 순서대로 넣는다. 없으면 .env에 정한 모델을 쓴다.
+
     API 키가 여러 개면 요청마다 시작 키를 번갈아 고르고, 다시 시도할 때마다 다음 키를 쓴다.
     한도 초과(429)는 키마다 따로이므로 다른 키가 남아 있으면 기다리지 않고 바로 그 키로 보낸다.
     """
     try:
-        response = _generate(contents, config, attempts=attempts, timeout=timeout)
+        response = _generate(contents, config, models=models or get_models(), attempts=attempts, timeout=timeout)
     except Exception:
         GEMINI_GENERATE.labels("failed").inc()
         raise
@@ -118,14 +121,14 @@ def generate(
     return response
 
 
-def _generate(contents, config, *, attempts: int, timeout: float) -> types.GenerateContentResponse:
+def _generate(contents, config, *, models: list[str], attempts: int, timeout: float) -> types.GenerateContentResponse:
     clients = get_clients()
     turn = _next_turn()
     config = config or types.GenerateContentConfig()
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
 
-    for model in get_models():
+    for model in models:
         waited = 0.0
         for attempt in range(1, attempts + 1):
             key_index = (turn + attempt - 1) % len(clients)
@@ -205,12 +208,11 @@ def _call(client, model, contents, config, deadline) -> types.GenerateContentRes
     result = "error"
     try:
         seconds = max(min(CALL_TIMEOUT, deadline - time.monotonic()), MIN_CALL_TIMEOUT)
+        options = (config.http_options or types.HttpOptions()).model_copy(update={"timeout": int(seconds * 1000)})
         response = client.models.generate_content(
             model=model,
             contents=contents,
-            config=config.model_copy(
-                update={"http_options": types.HttpOptions(timeout=int(seconds * 1000))}
-            ),
+            config=config.model_copy(update={"http_options": options}),
         )
         result = "ok"
         return response
