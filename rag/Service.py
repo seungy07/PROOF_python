@@ -42,10 +42,15 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 JUDGE_WORKERS = 5
 # 경력이 안 맞는 공고를 빼고도 5개를 채우도록 넉넉히 뽑는 후보 수
 CANDIDATE_LIMIT = 50
+# 한 번에 판정할 공고 수
+RECOMMEND_SIZE = 5
+# "더 추천받기"로 이어서 볼 수 있는 최대 공고 수 (15위 밖은 매칭률이 크게 떨어진다)
+RECOMMEND_LIMIT = 15
 
 
 #=================================
-def recommend_postings(version_ids: list[int]) -> dict: # 숫자형 list가 매개변수 이고 딕셔너리로 반환
+# exclude_posting_ids는 화면에 이미 보여준 공고로, "더 추천받기"에서 이 공고들을 빼고 다음 5개를 고른다.
+def recommend_postings(version_ids: list[int], exclude_posting_ids: list[int] | None = None) -> dict: # 숫자형 list가 매개변수 이고 딕셔너리로 반환
     with psycopg.connect(DATABASE_URL) as conn:         # pg DB 접속
         register_vector(conn)                           # pg 제어함수에 DB정보 주입
         user_id = check_versions(conn, version_ids)     # 유저 체크
@@ -53,15 +58,19 @@ def recommend_postings(version_ids: list[int]) -> dict: # 숫자형 list가 매�
         career = find_career(find_career_chunks(conn, version_ids))
         newcomer = career is not None and career[0] == 0
 
-        # 얻은 벡터로 가까운 공고부터 보면서, 필수 경력이 안 맞는 공고를 빼고 5개를 고른다.
-        postings = []
+        # 얻은 벡터로 가까운 공고부터 보면서, 필수 경력이 안 맞는 공고를 빼고 15개까지 추린다.
+        candidates = []
         for posting in find_postings(conn, vector, limit=CANDIDATE_LIMIT, newcomer=newcomer):
             requirements = get_requirements(conn, posting[0], posting[1])
             if any(kind == "REQUIRED" and is_career_mismatch(content, career) for _, kind, content in requirements):
                 continue
-            postings.append(posting)
-            if len(postings) == 5:
+            candidates.append(posting)
+            if len(candidates) == RECOMMEND_LIMIT:
                 break
+
+        shown = set(exclude_posting_ids or [])
+        remaining = [posting for posting in candidates if posting[0] not in shown]
+        postings = remaining[:RECOMMEND_SIZE]
 
         # 이미 같은 자료로 분석한 공고는 저장된 결과를 그대로 사용한다.
         saved_ids = {  # 유저id, 공고 ID, 공고 버전Id, 사용자 목록id들을 함수에 넣어서 저장된 분석 결과를 찾고 딕셔너리에 넣음
@@ -142,7 +151,12 @@ def recommend_postings(version_ids: list[int]) -> dict: # 숫자형 list가 매�
         key=lambda result: -1 if result["match_rate"] is None else result["match_rate"],
         reverse=True,
     )
-    return {"recommendation_id": recommendation_id, "results": results}
+    # 판정에 실패한 공고는 보여준 적이 없으므로 남은 공고로 세어 다음에 다시 판정한다.
+    return {
+        "recommendation_id": recommendation_id,
+        "results": results,
+        "has_more": len(remaining) > len(results),
+    }
 
 
 #=================================

@@ -98,11 +98,11 @@ def test_experienced_meets_upper_limit_only(content, months, verdict):
 @pytest.fixture
 def recommend(monkeypatch):
     """요건 {공고 ID: (종류, 내용)}과 경력 문단으로 추천을 실행해 판정한 공고 ID를 돌려준다."""
-    def run(postings, career_text, career_only=()):
+    def run(postings, career_text, career_only=(), shown=(), failed=()):
         monkeypatch.setattr(Service.psycopg, "connect", lambda *args: nullcontext(None))
         fakes = {
             "register_vector": None, "check_versions": 1, "get_user_vector": None, "find_saved_analysis": None,
-            "find_posting_chunks": [], "save_recommendation": 1, "finish_recommendation": None,
+            "save_recommendation": 1, "finish_recommendation": None,
             "save_analysis": 1, "save_results": None, "find_career_chunks": [(1, career_text)],
         }
         for name, value in fakes.items():
@@ -110,7 +110,16 @@ def recommend(monkeypatch):
         monkeypatch.setattr(Service, "find_postings", lambda conn, vector, limit, newcomer: [
             (i, 1, 0.9) for i in postings if not (newcomer and i in career_only)][:limit])
         monkeypatch.setattr(Service, "get_requirements", lambda conn, i, version: [(i, *postings[i])])
-        return {result["posting_id"] for result in Service.recommend_postings([1])["results"]}
+        monkeypatch.setattr(Service, "find_posting_chunks", lambda conn, requirements, version_ids: requirements)
+
+        def analyze(requirements, chunks, career):
+            if requirements[0][0] in failed:
+                raise RuntimeError("Gemini 실패")
+            return [], 0, 1, 0.0
+
+        monkeypatch.setattr(Service, "analyze_posting", analyze)
+        run.response = Service.recommend_postings([1], list(shown))
+        return {result["posting_id"] for result in run.response["results"]}
 
     return run
 
@@ -134,3 +143,23 @@ def test_newcomer_skips_career_only_posting_but_experienced_gets_both(recommend)
 
 def test_recommendation_can_be_empty(recommend):
     assert recommend({1: ("REQUIRED", "경력 3년 이상")}, "경력\n신입") == set()
+
+
+def test_recommend_more_continues_after_shown(recommend):
+    """보여준 공고를 뺀 다음 5개를 주고, 가까운 15개까지만 이어 간다."""
+    postings = {i: ("REQUIRED", "경력 2년 이상" if i == 2 else "Java 개발 경험") for i in range(1, 21)}
+    assert recommend(postings, "경력\n신입") == {1, 3, 4, 5, 6}
+    assert recommend.response["has_more"] is True
+    assert recommend(postings, "경력\n신입", shown=[1, 3, 4, 5, 6]) == {7, 8, 9, 10, 11}
+    assert recommend.response["has_more"] is True
+    assert recommend(postings, "경력\n신입", shown=[1, *range(3, 12)]) == {12, 13, 14, 15, 16}
+    assert recommend.response["has_more"] is False
+
+
+def test_recommend_more_retries_failed_posting(recommend):
+    """판정에 실패한 공고는 보여준 적이 없으므로 다음 요청에서 다시 판정한다."""
+    postings = {i: ("REQUIRED", "Java 개발 경험") for i in range(1, 6)}
+    assert recommend(postings, "총 경력 3년", failed={3}) == {1, 2, 4, 5}
+    assert recommend.response["has_more"] is True
+    assert recommend(postings, "총 경력 3년", shown=[1, 2, 4, 5]) == {3}
+    assert recommend.response["has_more"] is False

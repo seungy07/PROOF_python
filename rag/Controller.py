@@ -8,6 +8,7 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 
 class RecommendationRequest(BaseModel):
     version_ids: list[int]
+    exclude_posting_ids: list[int] = []
 
 
 class PostingMatchRequest(BaseModel):
@@ -21,7 +22,7 @@ class PostingMatchRequest(BaseModel):
 @router.post("/recommendations")
 def recommend(req: RecommendationRequest) -> dict:                              #req = 매개변수, 딕셔너리로 반환
     try:
-        return Service.recommend_postings(req.version_ids)                       #지정 함수 반환값을 반환
+        return Service.recommend_postings(req.version_ids, req.exclude_posting_ids)                       #지정 함수 반환값을 반환
     except Service.InvalidVersions as error:
         raise HTTPException(status_code=400, detail=str(error)) from error       # 예외처리
     except Service.RecommendationFailed as error:
