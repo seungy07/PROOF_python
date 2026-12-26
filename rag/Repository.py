@@ -148,6 +148,14 @@ def find_career_chunks(conn, version_ids: list[int]) -> list[tuple]:
     ).fetchall()
 
 
+# 요건의 기술이 자료 어디에도 없는지 보려고 고른 자료의 문단을 모두 가져온다.
+def find_all_chunks(conn, version_ids: list[int]) -> list[tuple]:
+    return conn.execute(
+        "SELECT id, content FROM chunks WHERE version_id = ANY(%s) ORDER BY id",
+        (version_ids,),
+    ).fetchall()
+
+
 # 근거 문단이 어느 자료 버전에서 나왔는지 청크 ID별로 찾는다.
 def get_chunk_versions(conn, chunk_ids: list[int]) -> dict[int, int]:
     return dict(

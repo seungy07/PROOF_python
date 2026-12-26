@@ -5,9 +5,11 @@ from typing import Literal
 
 from google.genai import types
 from pydantic import BaseModel
+from rdflib import Graph
 
 from core import gemini
 from rag.Exceptions import RecommendationFailed
+from rag.skill_ontology import find_unsupported
 
 
 # ---- 공고 한 건 판정 (recommend_postings · compare_posting) ----
@@ -20,7 +22,8 @@ class Judgement(BaseModel):
 
 # 추천과 직접 비교가 같은 입력(그 공고의 요건과 그 요건으로 찾은 문단)으로 공고 한 건을 판정한다.
 def analyze_posting(
-    requirements: list[tuple], chunks: list[tuple], career: tuple[int, int, str] | None = None
+    requirements: list[tuple], chunks: list[tuple], career: tuple[int, int, str] | None = None,
+    skills: Graph | None = None,
 ) -> tuple[list[tuple], int, int, float | None]:
     if not requirements:
         return [], 0, 0, None
@@ -32,7 +35,7 @@ def analyze_posting(
         else {requirement_id: Judgement(requirement_no=0, verdict="NOT_FOUND")
               for requirement_id, _, _ in requirements}
     )
-    return evaluate_posting(requirements, judgements, chunks, career)
+    return evaluate_posting(requirements, judgements, chunks, career, skills)
 
 
 # 추천과 직접 비교에서 Gemini로 요건을 판정한다.
@@ -89,9 +92,17 @@ def evaluate_posting(
     judgements: dict[int, Judgement],
     chunks: list[tuple],
     career: tuple[int, int, str] | None = None,
+    skills: Graph | None = None,
 ) -> tuple[list[tuple], int, int, float | None]:
     if any(requirement_id not in judgements for requirement_id, _, _ in requirements):
         raise RecommendationFailed("일부 공고 요건의 판정이 누락됐어요.")
+
+    # Gemini가 충족이라고 한 요건 가운데 요건의 기술이 자료 전체에 없는 것을 온톨로지로 찾는다.
+    unsupported = set() if skills is None else find_unsupported(skills, {
+        requirement_id: (content, judgements[requirement_id].quote or "")
+        for requirement_id, _, content in requirements
+        if judgements[requirement_id].verdict == "CONFIRMED"
+    })
 
     results = []
     for requirement_id, _, content in requirements:
@@ -108,7 +119,7 @@ def evaluate_posting(
         quote = judgement.quote if judgement.verdict != "NOT_FOUND" else None
         chunk_id = find_quote(quote, chunks)
 
-        if chunk_id is None:
+        if chunk_id is None or requirement_id in unsupported:
             results.append((requirement_id, "NOT_FOUND", None, None))
         else:
             results.append((requirement_id, judgement.verdict, chunk_id, quote))

@@ -104,6 +104,7 @@ def recommend(monkeypatch):
             "register_vector": None, "check_versions": 1, "get_user_vector": None, "find_saved_analysis": None,
             "save_recommendation": 1, "finish_recommendation": None,
             "save_analysis": 1, "save_results": None, "find_career_chunks": [(1, career_text)],
+            "find_all_chunks": [],
         }
         for name, value in fakes.items():
             monkeypatch.setattr(Service, name, lambda *args, value=value, **kwargs: value)
@@ -112,7 +113,7 @@ def recommend(monkeypatch):
         monkeypatch.setattr(Service, "get_requirements", lambda conn, i, version: [(i, *postings[i])])
         monkeypatch.setattr(Service, "find_posting_chunks", lambda conn, requirements, version_ids: requirements)
 
-        def analyze(requirements, chunks, career):
+        def analyze(requirements, chunks, career, skills):
             if requirements[0][0] in failed:
                 raise RuntimeError("Gemini 실패")
             return [], 0, 1, 0.0

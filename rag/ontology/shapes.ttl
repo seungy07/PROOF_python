@@ -1,0 +1,48 @@
+# SHACL 검증 규칙. 온톨로지는 빠진 정보를 오류로 보지 않으므로, 데이터가 갖춰야 할 모양은 여기서 따로 확인한다.
+# tests/test_ontology.py가 실행한다. ontology.ttl을 고친 뒤에는 이 테스트를 돌린다.
+@prefix : <https://proof.local/onto#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+:Prefixes sh:declare
+    [ sh:prefix "" ; sh:namespace "https://proof.local/onto#"^^xsd:anyURI ] ,
+    [ sh:prefix "rdfs" ; sh:namespace "http://www.w3.org/2000/01/rdf-schema#"^^xsd:anyURI ] ,
+    [ sh:prefix "skos" ; sh:namespace "http://www.w3.org/2004/02/skos/core#"^^xsd:anyURI ] .
+
+:SkillShape a sh:NodeShape ;
+    sh:targetClass :Skill ;
+    sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "기술에는 대표 이름(rdfs:label)이 하나 있어야 해요." ] ;
+    sh:property [ sh:path :basedOn ; sh:class :Skill ;
+        sh:message "basedOn은 등록된 기술만 가리켜야 해요." ] ;
+    sh:property [ sh:path :partOf ; sh:class :Skill ;
+        sh:message "partOf는 등록된 기술만 가리켜야 해요." ] ;
+    sh:sparql [ sh:prefixes :Prefixes ;
+        sh:message "basedOn · partOf가 돌고 돌아 자기 자신을 가리켜요." ;
+        sh:select "SELECT $this WHERE { $this (:basedOn|:partOf)+ $this }" ] ;
+    sh:sparql [ sh:prefixes :Prefixes ;
+        sh:message "다른 기술이나 종류와 이름이 겹쳐요: {?value}" ;
+        sh:select """SELECT $this ?value WHERE {
+            $this rdfs:label|skos:altLabel ?value .
+            ?other rdfs:label|skos:altLabel ?name .
+            FILTER (?other != $this && LCASE(STR(?name)) = LCASE(STR(?value)))
+        }""" ] .
+
+:ApplicantShape a sh:NodeShape ;
+    sh:targetClass :Applicant ;
+    sh:property [ sh:path :mentions ; sh:class :Skill ;
+        sh:message "지원자의 기술은 등록된 기술이어야 해요." ] .
+
+:RequirementShape a sh:NodeShape ;
+    sh:targetClass :Requirement ;
+    sh:property [ sh:path :hasCondition ; sh:minCount 1 ; sh:class :Condition ;
+        sh:message "요건에는 조건이 하나 이상 있어야 해요." ] .
+
+:ConditionShape a sh:NodeShape ;
+    sh:targetClass :Condition ;
+    sh:property [ sh:path :accepts ; sh:class :Skill ;
+        sh:message "조건은 등록된 기술만 인정해야 해요." ] ;
+    sh:property [ sh:path [ sh:alternativePath ( :accepts :acceptsKind ) ] ; sh:minCount 1 ;
+        sh:message "조건에는 인정하는 기술이나 종류가 하나 이상 있어야 해요." ] .

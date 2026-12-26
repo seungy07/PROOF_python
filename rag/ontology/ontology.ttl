@@ -1,0 +1,149 @@
+# 기술 온톨로지 (OWL 2 RL 범위). 설계도(TBox)와 기술 데이터(ABox의 기술 부분)만 담는다.
+# 지원자와 요건은 rag/skill_ontology.py가 자료와 공고에서 읽어 같은 그래프에 넣는다.
+@prefix : <https://proof.local/onto#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+
+<https://proof.local/onto> a owl:Ontology .
+
+# ---- 설계도: 클래스 ----
+:Applicant a owl:Class .
+:Requirement a owl:Class .
+:Condition a owl:Class .   # 요건 하나를 이루는 조건. "A와 B 모두"는 조건 2개, "A 또는 B"는 조건 1개
+:Skill a owl:Class .
+
+:Language rdfs:subClassOf :Skill .
+:Framework rdfs:subClassOf :Skill .
+:Library rdfs:subClassOf :Skill .
+:Platform rdfs:subClassOf :Skill .
+:Tool rdfs:subClassOf :Skill .
+
+:Database rdfs:subClassOf :Skill ; skos:altLabel "데이터베이스" .
+:RelationalDatabase rdfs:subClassOf :Database ; skos:altLabel "관계형 데이터베이스", "RDBMS", "RDB" .
+:NoSqlDatabase rdfs:subClassOf :Database ; skos:altLabel "NoSQL" .
+:SearchEngine rdfs:subClassOf :Database .
+:MessageBroker rdfs:subClassOf :Skill ; skos:altLabel "메시지 큐", "메시지 브로커" .
+:TestFramework rdfs:subClassOf :Tool .
+:LoadTestTool rdfs:subClassOf :Tool .
+:MonitoringTool rdfs:subClassOf :Tool ; skos:altLabel "APM" .
+:CiCdTool rdfs:subClassOf :Tool ; skos:altLabel "CI/CD" .
+:FaultToleranceLibrary rdfs:subClassOf :Library .
+:ServerStateLibrary rdfs:subClassOf :Library ; skos:altLabel "서버 상태 관리 라이브러리" .
+:ClientStateLibrary rdfs:subClassOf :Library .
+:ChartLibrary rdfs:subClassOf :Library ; skos:altLabel "데이터 시각화 라이브러리" .
+:CrdtLibrary rdfs:subClassOf :Library .
+:AnimationLibrary rdfs:subClassOf :Library .
+:MonorepoTool rdfs:subClassOf :Tool .
+:HostingPlatform rdfs:subClassOf :Platform .
+
+# ---- 설계도: 관계와 추론 규칙 ----
+:basedOn a owl:ObjectProperty, owl:TransitiveProperty ; rdfs:domain :Skill ; rdfs:range :Skill .
+:partOf a owl:ObjectProperty, owl:TransitiveProperty ; rdfs:domain :Skill ; rdfs:range :Skill .
+:mentions a owl:ObjectProperty ; rdfs:subPropertyOf :hasSkill .   # 자료에 이름이 적혀 있음
+:hasSkill a owl:ObjectProperty ; rdfs:domain :Applicant ; rdfs:range :Skill ;
+    owl:propertyChainAxiom ( :hasSkill :basedOn ) , ( :hasSkill :partOf ) .
+:hasCondition a owl:ObjectProperty ; rdfs:domain :Requirement ; rdfs:range :Condition .
+:accepts a owl:ObjectProperty ; rdfs:domain :Condition ; rdfs:range :Skill .
+:acceptsKind a owl:AnnotationProperty .   # "Kafka 등 메시지 큐"처럼 종류만 맞으면 되는 조건
+
+# ---- 기술: 언어 ----
+:Java a :Language ; rdfs:label "Java" ; skos:altLabel "자바" .
+:Kotlin a :Language ; rdfs:label "Kotlin" ; skos:altLabel "코틀린" .
+:JavaScript a :Language ; rdfs:label "JavaScript" ; skos:altLabel "JS", "자바스크립트" .
+:TypeScript a :Language ; rdfs:label "TypeScript" ; skos:altLabel "TS", "타입스크립트" ; :basedOn :JavaScript .
+:SQL a :Language ; rdfs:label "SQL" ; :basedOn :AnyRelationalDatabase .   # SQL을 썼다면 제품 이름이 없어도 관계형 데이터베이스를 쓴 것이다
+:AnyRelationalDatabase a :RelationalDatabase ; rdfs:label "이름 없는 관계형 데이터베이스" .
+:HTML a :Language ; rdfs:label "HTML" .
+:CSS a :Language ; rdfs:label "CSS" .
+
+# ---- 기술: 백엔드 ----
+:SpringFramework a :Framework ; rdfs:label "Spring" ; skos:altLabel "스프링", "Spring Framework" ; :basedOn :Java .
+:SpringBoot a :Framework ; rdfs:label "Spring Boot" ; skos:altLabel "스프링 부트" ; :basedOn :SpringFramework .
+:SpringBatch a :Framework ; rdfs:label "Spring Batch" ; skos:altLabel "스프링 배치" ; :basedOn :SpringFramework .
+:JPA a :Library ; rdfs:label "JPA" ; :basedOn :Java .
+:SpringDataJPA a :Library ; rdfs:label "Spring Data JPA" ; :basedOn :SpringFramework, :JPA .
+:Hibernate a :Library ; rdfs:label "Hibernate" ; skos:altLabel "하이버네이트" ; :basedOn :JPA .
+:QueryDSL a :Library ; rdfs:label "QueryDSL" ; :basedOn :Java .
+:NodeJS a :Platform ; rdfs:label "Node.js" ; skos:altLabel "NodeJS" ; :basedOn :JavaScript .
+:NestJS a :Framework ; rdfs:label "NestJS" ; :basedOn :NodeJS, :TypeScript .
+:Resilience4j a :FaultToleranceLibrary ; rdfs:label "Resilience4j" ; :basedOn :Java .
+:WebSocket a :Skill ; rdfs:label "WebSocket" ; skos:altLabel "웹소켓" .
+
+# ---- 기술: 데이터 ----
+:MySQL a :RelationalDatabase ; rdfs:label "MySQL" ; :basedOn :SQL .
+:PostgreSQL a :RelationalDatabase ; rdfs:label "PostgreSQL" ; skos:altLabel "Postgres" ; :basedOn :SQL .
+:Oracle a :RelationalDatabase ; rdfs:label "Oracle" ; skos:altLabel "오라클" ; :basedOn :SQL .
+:MariaDB a :RelationalDatabase ; rdfs:label "MariaDB" ; skos:altLabel "마리아DB" ; :basedOn :SQL .
+:MongoDB a :NoSqlDatabase ; rdfs:label "MongoDB" ; skos:altLabel "몽고DB" .
+:Redis a :NoSqlDatabase ; rdfs:label "Redis" ; skos:altLabel "레디스" .
+:Redisson a :Library ; rdfs:label "Redisson" ; :basedOn :Redis, :Java .
+:Elasticsearch a :SearchEngine ; rdfs:label "Elasticsearch" ; skos:altLabel "엘라스틱서치" .
+:OpenSearch a :SearchEngine ; rdfs:label "OpenSearch" ; :basedOn :Elasticsearch .
+:Kafka a :MessageBroker ; rdfs:label "Kafka" ; skos:altLabel "Apache Kafka", "카프카" .
+:SQS a :MessageBroker ; rdfs:label "SQS" ; skos:altLabel "AWS SQS" ; :partOf :AWS .
+:SNS a :MessageBroker ; rdfs:label "AWS SNS" ; skos:altLabel "Amazon SNS" ; :partOf :AWS .
+:RabbitMQ a :MessageBroker ; rdfs:label "RabbitMQ" .
+
+# ---- 기술: 인프라 ----
+:AWS a :Platform ; rdfs:label "AWS" .
+:EC2 a :Platform ; rdfs:label "EC2" ; :partOf :AWS .
+:S3 a :Platform ; rdfs:label "S3" ; :partOf :AWS .
+:RDS a :Platform ; rdfs:label "RDS" ; :partOf :AWS .
+:ECS a :Platform ; rdfs:label "ECS" ; :partOf :AWS .
+:Lambda a :Platform ; rdfs:label "AWS Lambda" ; skos:altLabel "Lambda" ; :partOf :AWS .
+:Docker a :Tool ; rdfs:label "Docker" ; skos:altLabel "도커" .
+:DockerCompose a :Tool ; rdfs:label "Docker Compose" ; :basedOn :Docker .
+:Kubernetes a :Platform ; rdfs:label "Kubernetes" ; skos:altLabel "K8s", "쿠버네티스" .
+:EKS a :Platform ; rdfs:label "EKS" ; :basedOn :Kubernetes ; :partOf :AWS .
+:Helm a :Tool ; rdfs:label "Helm" ; :basedOn :Kubernetes .
+:Nginx a :Tool ; rdfs:label "Nginx" .
+:Git a :Tool ; rdfs:label "Git" .
+:PullRequest a :Skill ; rdfs:label "Pull Request" ; skos:altLabel "풀 리퀘스트" ; :basedOn :Git .
+:GitHub a :Platform ; rdfs:label "GitHub" ; skos:altLabel "깃허브" ; :basedOn :Git .
+:GitLab a :Platform ; rdfs:label "GitLab" ; skos:altLabel "깃랩" ; :basedOn :Git .
+:GitHubActions a :CiCdTool ; rdfs:label "GitHub Actions" ; skos:altLabel "깃허브 액션" ; :partOf :GitHub .
+:Jenkins a :CiCdTool ; rdfs:label "Jenkins" ; skos:altLabel "젠킨스" .
+:Prometheus a :MonitoringTool ; rdfs:label "Prometheus" ; skos:altLabel "프로메테우스" .
+:Grafana a :MonitoringTool ; rdfs:label "Grafana" ; skos:altLabel "그라파나" .
+:Datadog a :MonitoringTool ; rdfs:label "Datadog" ; skos:altLabel "Datadog RUM" .
+:Sentry a :MonitoringTool ; rdfs:label "Sentry" .
+:Vercel a :HostingPlatform ; rdfs:label "Vercel" .
+
+# ---- 기술: 테스트 ----
+:JUnit a :TestFramework ; rdfs:label "JUnit" ; skos:altLabel "JUnit5" ; :basedOn :Java .
+:Mockito a :TestFramework ; rdfs:label "Mockito" ; :basedOn :Java .
+:Testcontainers a :TestFramework ; rdfs:label "Testcontainers" ; :basedOn :Docker .
+:Kotest a :TestFramework ; rdfs:label "Kotest" ; :basedOn :Kotlin .
+:MockK a :TestFramework ; rdfs:label "MockK" ; :basedOn :Kotlin .
+:Jest a :TestFramework ; rdfs:label "Jest" ; :basedOn :JavaScript .
+:ReactTestingLibrary a :TestFramework ; rdfs:label "React Testing Library" ; skos:altLabel "RTL" ; :basedOn :React .
+:Playwright a :TestFramework ; rdfs:label "Playwright" .
+:JMeter a :LoadTestTool ; rdfs:label "JMeter" .
+:NGrinder a :LoadTestTool ; rdfs:label "nGrinder" .
+
+# ---- 기술: 프론트엔드 ----
+:React a :Library ; rdfs:label "React" ; skos:altLabel "리액트" ; :basedOn :JavaScript .
+:NextJS a :Framework ; rdfs:label "Next.js" ; :basedOn :React .
+:Vue a :Framework ; rdfs:label "Vue" ; skos:altLabel "Vue.js" ; :basedOn :JavaScript .
+:Nuxt a :Framework ; rdfs:label "Nuxt" ; :basedOn :Vue .
+:Pinia a :ClientStateLibrary ; rdfs:label "Pinia" ; :basedOn :Vue .
+:TanStackQuery a :ServerStateLibrary ; rdfs:label "TanStack Query" ; skos:altLabel "React Query" .
+:Zustand a :ClientStateLibrary ; rdfs:label "Zustand" ; :basedOn :React .
+:ReduxToolkit a :ClientStateLibrary ; rdfs:label "Redux Toolkit" ; skos:altLabel "Redux" .
+:Recoil a :ClientStateLibrary ; rdfs:label "Recoil" ; :basedOn :React .
+:Storybook a :Tool ; rdfs:label "Storybook" .
+:Figma a :Tool ; rdfs:label "Figma" ; skos:altLabel "피그마" .
+:ChartJS a :ChartLibrary ; rdfs:label "Chart.js" ; :basedOn :JavaScript .
+:Recharts a :ChartLibrary ; rdfs:label "Recharts" ; :basedOn :React .
+:D3 a :ChartLibrary ; rdfs:label "D3.js" ; skos:altLabel "D3" ; :basedOn :JavaScript .
+:ECharts a :ChartLibrary ; rdfs:label "ECharts" ; :basedOn :JavaScript .
+:Canvas a :ChartLibrary ; rdfs:label "Canvas" .
+:WebGL a :ChartLibrary ; rdfs:label "WebGL" .
+:FramerMotion a :AnimationLibrary ; rdfs:label "Framer Motion" ; :basedOn :React .
+:Yjs a :CrdtLibrary ; rdfs:label "Yjs" ; :basedOn :JavaScript .
+:WebAssembly a :Skill ; rdfs:label "WebAssembly" .
+:WebWorker a :Skill ; rdfs:label "Web Worker" .
+:Turborepo a :MonorepoTool ; rdfs:label "Turborepo" .
+:PnpmWorkspace a :MonorepoTool ; rdfs:label "pnpm workspace" .

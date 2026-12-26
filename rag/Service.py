@@ -13,11 +13,13 @@ from rag.Exceptions import (
     PostingUnavailable,
     RecommendationFailed,
 )
+from rag.skill_ontology import infer_skills
 from rag.utils import analyze_posting, find_career, is_career_mismatch
 from rag.Repository import (
     check_match_versions,
     check_posting_version,
     check_versions,
+    find_all_chunks,
     find_career_chunks,
     find_posting_chunks,
     find_postings,
@@ -93,12 +95,13 @@ def recommend_postings(version_ids: list[int], exclude_posting_ids: list[int] | 
                 (posting, requirements, find_posting_chunks(conn, requirements, version_ids))   #리스트에 담아놓기(공고정보,요건,유사한 청크)
             )
 
+        all_chunks = find_all_chunks(conn, version_ids) if pending else []
         recommendation_id = save_recommendation(conn, user_id, len(postings)) #추천 공고 저장
  
     def judge(item: tuple) -> tuple[tuple | None, Exception | None]:  # 반환값을 [결과, 에러]로 줌
         posting, requirements, chunks = item # 언패킹 item값을 3개에 변수에 담음 
         try:
-            return analyze_posting(requirements, chunks, career), None      #청크와 요건 분석   즉, 결과, 에러 정보 반환
+            return analyze_posting(requirements, chunks, career, skills), None      #청크와 요건 분석   즉, 결과, 에러 정보 반환
         except Exception as error:                                  #에러는  해당 공고 로그 남김
             logger.exception(
                 "요건 판정 실패: recommendation_id=%s, posting_id=%s",
@@ -108,6 +111,7 @@ def recommend_postings(version_ids: list[int], exclude_posting_ids: list[int] | 
 
     # Gemini 요청은 DB 연결을 닫은 뒤 공고별로 동시에 실행한다.
     if pending:
+        skills = infer_skills(all_chunks)  # 추론은 요청마다 한 번만 하고 공고들이 같이 쓴다.
         with ThreadPoolExecutor(max_workers=min(JUDGE_WORKERS, len(pending))) as pool:
             outcomes = list(pool.map(judge, pending))      # 공고를 스레드로 판단함수에 돌림 그걸 리스트로 저장
     else:
@@ -192,13 +196,14 @@ def compare_posting(
 
         career_chunks = find_career_chunks(conn, version_ids)
         career = find_career(career_chunks)
+        all_chunks = find_all_chunks(conn, version_ids)
         chunk_versions = get_chunk_versions(
             conn, [chunk_id for chunk_id, _ in chunks + career_chunks]
         )
 
     # Gemini 요청은 DB 조회를 마친 뒤 실행한다.
     try:
-        rows, matched, evaluated, match_rate = analyze_posting(requirements, chunks, career)
+        rows, matched, evaluated, match_rate = analyze_posting(requirements, chunks, career, infer_skills(all_chunks))
     except Exception as error:
         logger.exception("직접 비교 판정 실패: posting_id=%s", posting_id)
         raise RecommendationFailed("공고를 분석하지 못했어요. 잠시 뒤 다시 시도해 주세요.") from error
