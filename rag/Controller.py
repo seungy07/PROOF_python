@@ -8,6 +8,7 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 
 class RecommendationRequest(BaseModel):
     version_ids: list[int]
+    exclude_posting_ids: list[int] = []
 
 
 class PostingMatchRequest(BaseModel):
@@ -19,13 +20,13 @@ class PostingMatchRequest(BaseModel):
 
 # 자료를 기준으로 추천 공고와 공고별 매칭률을 반환한다.
 @router.post("/recommendations")
-def recommend(req: RecommendationRequest) -> dict:
+def recommend(req: RecommendationRequest) -> dict:                              #req = 매개변수, 딕셔너리로 반환
     try:
-        return Service.recommend_postings(req.version_ids)
+        return Service.recommend_postings(req.version_ids, req.exclude_posting_ids)                       #지정 함수 반환값을 반환
     except Service.InvalidVersions as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
+        raise HTTPException(status_code=400, detail=str(error)) from error       # 예외처리
     except Service.RecommendationFailed as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
+        raise HTTPException(status_code=502, detail=str(error)) from error       # 예외처리
 
 
 # Spring이 지정한 공고 한 건을 선택한 자료와 비교한다.
